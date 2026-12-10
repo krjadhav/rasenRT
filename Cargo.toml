@@ -1,0 +1,16 @@
+[package]
+name = "rasenrt"
+version = "0.1.0"
+edition = "2021"
+description = "A minimal autoregressive transformer inference loop: tokenize, prefill, decode, sample, detokenize."
+
+[dependencies]
+ndarray = "0.16"
+rand = "0.8"
+safetensors = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokenizers = "0.21"
+
+[profile.release]
+opt-level = 3

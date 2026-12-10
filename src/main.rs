@@ -1,0 +1,446 @@
+//! rasenrt — a minimal autoregressive transformer inference loop.
+//!
+//! Pipeline: tokenize → prefill → decode loop → sample → detokenize.
+//! One file, no backend abstraction: plain `ndarray` matmuls on CPU,
+//! naive O(n²) attention with a preallocated KV cache.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use ndarray::{Array1, Array2, Array3, ArrayView1, s};
+use rand::Rng;
+use safetensors::tensor::{SafeTensors, TensorView};
+
+// ---------------------------------------------------------------------------
+// Config + weights
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, serde::Deserialize)]
+struct Config {
+    hidden_size: usize,
+    #[allow(dead_code)]
+    intermediate_size: usize, // inferred from tensor shapes at load; kept for validation
+    num_hidden_layers: usize,
+    num_attention_heads: usize,
+    num_key_value_heads: usize,
+    rms_norm_eps: f32,
+    rope_theta: f32,
+    eos_token_id: u32,
+    tie_word_embeddings: bool,
+}
+
+struct Layer {
+    input_layernorm: Array1<f32>,
+    q_proj: Array2<f32>,
+    k_proj: Array2<f32>,
+    v_proj: Array2<f32>,
+    o_proj: Array2<f32>,
+    post_attention_layernorm: Array1<f32>,
+    gate_proj: Array2<f32>,
+    up_proj: Array2<f32>,
+    down_proj: Array2<f32>,
+}
+
+struct Model {
+    config: Config,
+    embed: Array2<f32>, // [vocab, hidden] — doubles as lm_head (tied embeddings)
+    layers: Vec<Layer>,
+    norm: Array1<f32>,
+}
+
+/// Convert raw safetensors bytes to f32 (BF16 is a 16-bit truncation of f32,
+/// so loading is just `bits << 16`).
+fn tensor_to_f32(t: &TensorView<'_>) -> Array2<f32> {
+    let shape = t.shape();
+    assert!(shape.len() <= 2, "expected 1-D or 2-D tensor, got {:?}", shape);
+    let rows = if shape.len() == 2 { shape[0] } else { 1 };
+    let cols = *shape.last().unwrap();
+    let n = rows * cols;
+    let data: Vec<f32> = match t.dtype() {
+        safetensors::tensor::Dtype::BF16 => t
+            .data()
+            .chunks_exact(2)
+            .map(|b| f32::from_bits(u32::from(u16::from_le_bytes([b[0], b[1]])) << 16))
+            .collect(),
+        safetensors::tensor::Dtype::F32 => t
+            .data()
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect(),
+        other => panic!("unsupported dtype {other:?}"),
+    };
+    assert_eq!(data.len(), n);
+    Array2::from_shape_vec((rows, cols), data).unwrap()
+}
+
+fn load_weights(model_dir: &Path) -> Model {
+    let config: Config = serde_json::from_slice(
+        &std::fs::read(model_dir.join("config.json")).expect("read config.json"),
+    )
+    .expect("parse config.json");
+
+    let mut shards = vec![model_dir.join("model.safetensors")];
+    if model_dir.join("model.safetensors.index.json").exists() {
+        let index: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(model_dir.join("model.safetensors.index.json")).unwrap(),
+        )
+        .unwrap();
+        shards = index["weight_map"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|v| model_dir.join(v.as_str().unwrap()))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+    }
+
+    let mut tensors: HashMap<String, Array2<f32>> = HashMap::new();
+    for shard in &shards {
+        let bytes = std::fs::read(shard).expect("read safetensors shard");
+        let st = SafeTensors::deserialize(&bytes).expect("parse safetensors");
+        for (name, view) in st.tensors() {
+            tensors.insert(name, tensor_to_f32(&view));
+        }
+    }
+
+    fn take(tensors: &mut HashMap<String, Array2<f32>>, name: &str) -> Array2<f32> {
+        tensors.remove(name).unwrap_or_else(|| panic!("missing tensor {name}"))
+    }
+
+    let head = |l: usize, suffix: &str| format!("model.layers.{l}.{suffix}");
+    let layers = (0..config.num_hidden_layers)
+        .map(|l| Layer {
+            input_layernorm: take(&mut tensors, &head(l, "input_layernorm.weight")).row(0).to_owned(),
+            q_proj: take(&mut tensors, &head(l, "self_attn.q_proj.weight")),
+            k_proj: take(&mut tensors, &head(l, "self_attn.k_proj.weight")),
+            v_proj: take(&mut tensors, &head(l, "self_attn.v_proj.weight")),
+            o_proj: take(&mut tensors, &head(l, "self_attn.o_proj.weight")),
+            post_attention_layernorm: take(&mut tensors, &head(l, "post_attention_layernorm.weight"))
+                .row(0)
+                .to_owned(),
+            gate_proj: take(&mut tensors, &head(l, "mlp.gate_proj.weight")),
+            up_proj: take(&mut tensors, &head(l, "mlp.up_proj.weight")),
+            down_proj: take(&mut tensors, &head(l, "mlp.down_proj.weight")),
+        })
+        .collect();
+
+    let embed = take(&mut tensors, "model.embed_tokens.weight");
+    if !config.tie_word_embeddings {
+        tensors.remove("lm_head.weight"); // untied head not supported; see README
+    }
+
+    Model {
+        config,
+        embed,
+        layers,
+        norm: take(&mut tensors, "model.norm.weight").row(0).to_owned(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// KV cache — two growing arrays per layer, preallocated to max sequence length
+// ---------------------------------------------------------------------------
+
+struct Cache {
+    k: Vec<Array3<f32>>, // [n_kv_heads, max_len, head_dim] per layer
+    v: Vec<Array3<f32>>,
+    len: usize, // positions written so far
+}
+
+impl Cache {
+    fn new(model: &Model, max_len: usize) -> Self {
+        let c = &model.config;
+        let head_dim = c.hidden_size / c.num_attention_heads;
+        let mk = |_| {
+            Array3::<f32>::zeros((c.num_key_value_heads, max_len, head_dim))
+        };
+        Cache {
+            k: (0..c.num_hidden_layers).map(mk).collect(),
+            v: (0..c.num_hidden_layers).map(mk).collect(),
+            len: 0,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Forward pass: embed → N × (RMSNorm → attention → RMSNorm → MLP) → norm → logits
+// ---------------------------------------------------------------------------
+
+fn rms_norm(x: ArrayView1<f32>, w: ArrayView1<f32>, eps: f32) -> Array1<f32> {
+    let ms = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
+    let scale = 1.0 / (ms + eps).sqrt();
+    x.to_owned() * w.mapv(|v| v * scale)
+}
+
+/// In-place rotary position embedding on a [seq, n_heads, head_dim] tensor.
+/// Rotates (x[i], x[i + head_dim/2]) pairs — the rotate-half convention.
+fn rope(x: &mut Array3<f32>, pos_start: usize, theta: f32) {
+    let (seq, _, head_dim) = x.dim();
+    let half = head_dim / 2;
+    for s in 0..seq {
+        let pos = pos_start + s;
+        for i in 0..half {
+            let freq = theta.powf(-(2.0 * i as f32) / head_dim as f32);
+            let angle = pos as f32 * freq;
+            let (sin, cos) = angle.sin_cos();
+            for h in 0..x.dim().1 {
+                let a = x[[s, h, i]];
+                let b = x[[s, h, i + half]];
+                x[[s, h, i]] = a * cos - b * sin;
+                x[[s, h, i + half]] = a * sin + b * cos;
+            }
+        }
+    }
+}
+
+fn dot(a: ArrayView1<f32>, b: ArrayView1<f32>) -> f32 {
+    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
+}
+
+fn forward(model: &Model, tokens: &[u32], cache: &mut Cache) -> Array1<f32> {
+    let c = &model.config;
+    let t = tokens.len();
+    let d = c.hidden_size;
+    let n_heads = c.num_attention_heads;
+    let n_kv = c.num_key_value_heads;
+    let head_dim = d / n_heads;
+    let pos = cache.len;
+    assert!(pos + t <= cache.k[0].dim().1, "sequence longer than KV cache");
+
+    // embed
+    let mut x = Array2::<f32>::zeros((t, d));
+    for (i, &tok) in tokens.iter().enumerate() {
+        x.row_mut(i).assign(&model.embed.row(tok as usize));
+    }
+
+    for (li, layer) in model.layers.iter().enumerate() {
+        // --- attention block ---
+        let mut h = Array2::<f32>::zeros((t, d));
+        for i in 0..t {
+            h.row_mut(i)
+                .assign(&rms_norm(x.row(i), layer.input_layernorm.view(), c.rms_norm_eps));
+        }
+        let mut q = h.dot(&layer.q_proj.t()).into_shape_with_order((t, n_heads, head_dim)).unwrap();
+        let mut k = h.dot(&layer.k_proj.t()).into_shape_with_order((t, n_kv, head_dim)).unwrap();
+        let v = h.dot(&layer.v_proj.t()).into_shape_with_order((t, n_kv, head_dim)).unwrap();
+        rope(&mut q, pos, c.rope_theta);
+        rope(&mut k, pos, c.rope_theta);
+
+        // write new k/v into the cache (positions pos..pos+t)
+        for hh in 0..n_kv {
+            for s in 0..t {
+                cache.k[li]
+                    .slice_mut(s![hh, pos + s, ..])
+                    .assign(&k.slice(s![s, hh, ..]));
+                cache.v[li]
+                    .slice_mut(s![hh, pos + s, ..])
+                    .assign(&v.slice(s![s, hh, ..]));
+            }
+        }
+
+        // naive attention: every query attends to cache[0 .. pos+s].
+        // The cache only holds positions <= the query's own, so no causal mask is needed.
+        let mut attn = Array2::<f32>::zeros((t, d));
+        let group = n_heads / n_kv;
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        for s in 0..t {
+            let upto = pos + s + 1;
+            for hh in 0..n_heads {
+                let kvh = hh / group;
+                let q_h = q.slice(s![s, hh, ..]);
+                let mut scores = Vec::with_capacity(upto);
+                for j in 0..upto {
+                    scores.push(dot(q_h, cache.k[li].slice(s![kvh, j, ..])) * scale);
+                }
+                let max = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                let exps: Vec<f32> = scores.iter().map(|v| (v - max).exp()).collect();
+                let sum: f32 = exps.iter().sum();
+                let mut out = Array1::<f32>::zeros(head_dim);
+                for (j, e) in exps.iter().enumerate() {
+                    let a = e / sum;
+                    let v_j = cache.v[li].slice(s![kvh, j, ..]);
+                    for d_i in 0..head_dim {
+                        out[d_i] += a * v_j[d_i];
+                    }
+                }
+                attn.slice_mut(s![s, hh * head_dim..(hh + 1) * head_dim])
+                    .assign(&out);
+            }
+        }
+        x += &attn.dot(&layer.o_proj.t());
+
+        // --- MLP block (SwiGLU) ---
+        for i in 0..t {
+            h.row_mut(i).assign(&rms_norm(
+                x.row(i),
+                layer.post_attention_layernorm.view(),
+                c.rms_norm_eps,
+            ));
+        }
+        let gate = h.dot(&layer.gate_proj.t());
+        let up = h.dot(&layer.up_proj.t());
+        let mlp = (gate.mapv(|v| v * (1.0 / (1.0 + (-v).exp()))) * up).dot(&layer.down_proj.t());
+        x += &mlp;
+    }
+    cache.len = pos + t;
+
+    // final norm + lm_head (tied to embeddings)
+    let last = rms_norm(x.row(t - 1), model.norm.view(), c.rms_norm_eps);
+    last.dot(&model.embed.t())
+}
+
+// ---------------------------------------------------------------------------
+// Sampling: argmax, or temperature + top-p (nucleus)
+// ---------------------------------------------------------------------------
+
+fn sample(logits: &Array1<f32>, temperature: f32, top_p: f32, rng: &mut impl Rng) -> u32 {
+    if temperature <= 0.0 {
+        return logits
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .unwrap()
+            .0 as u32;
+    }
+    let scaled: Vec<f32> = logits.iter().map(|v| v / temperature).collect();
+    let max = scaled.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    let mut probs: Vec<(u32, f32)> = scaled
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (i as u32, (v - max).exp()))
+        .collect();
+    let total: f32 = probs.iter().map(|(_, p)| p).sum();
+    for p in probs.iter_mut() {
+        p.1 /= total;
+    }
+    probs.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    // nucleus: keep the smallest prefix whose cumulative probability exceeds top_p
+    let mut kept: Vec<(u32, f32)> = Vec::new();
+    let mut cum = 0.0;
+    for p in probs {
+        kept.push(p);
+        cum += p.1;
+        if cum >= top_p {
+            break;
+        }
+    }
+    let kept_total: f32 = kept.iter().map(|(_, p)| p).sum();
+    let mut roll: f32 = rng.gen::<f32>() * kept_total;
+    for (id, p) in kept {
+        roll -= p;
+        if roll <= 0.0 {
+            return id;
+        }
+    }
+    kept_fallback(logits)
+}
+
+fn kept_fallback(logits: &Array1<f32>) -> u32 {
+    logits
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+        .unwrap()
+        .0 as u32
+}
+
+// ---------------------------------------------------------------------------
+// CLI: tokenize → prefill → decode loop → detokenize
+// ---------------------------------------------------------------------------
+
+struct Args {
+    model_dir: PathBuf,
+    prompt: String,
+    max_tokens: usize,
+    temperature: f32,
+    top_p: f32,
+}
+
+fn parse_args() -> Args {
+    let mut model_dir = None;
+    let mut prompt = None;
+    let mut max_tokens = 200;
+    let mut temperature = 0.0;
+    let mut top_p = 0.9;
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--model" => model_dir = Some(PathBuf::from(it.next().unwrap())),
+            "--prompt" => prompt = Some(it.next().unwrap()),
+            "--max-tokens" => max_tokens = it.next().unwrap().parse().unwrap(),
+            "--temperature" => temperature = it.next().unwrap().parse().unwrap(),
+            "--top-p" => top_p = it.next().unwrap().parse().unwrap(),
+            _ => panic!("unknown argument {arg}"),
+        }
+    }
+    Args {
+        model_dir: model_dir.expect("--model <dir> is required"),
+        prompt: prompt.expect("--prompt <text> is required"),
+        max_tokens,
+        temperature,
+        top_p,
+    }
+}
+
+fn main() {
+    let args = parse_args();
+
+    let t0 = Instant::now();
+    let model = load_weights(&args.model_dir);
+    let tokenizer = tokenizers::Tokenizer::from_file(args.model_dir.join("tokenizer.json"))
+        .expect("load tokenizer.json");
+    let eos = model.config.eos_token_id;
+    eprintln!(
+        "loaded {} params in {:?}",
+        model.embed.len() + model.layers.iter().map(|l| {
+            l.q_proj.len() + l.k_proj.len() + l.v_proj.len() + l.o_proj.len()
+                + l.gate_proj.len() + l.up_proj.len() + l.down_proj.len()
+        }).sum::<usize>(),
+        t0.elapsed()
+    );
+
+    let prompt_ids = tokenizer
+        .encode(args.prompt.as_str(), true)
+        .unwrap()
+        .get_ids()
+        .to_vec();
+
+    let mut cache = Cache::new(&model, prompt_ids.len() + args.max_tokens);
+    let mut rng = rand::thread_rng();
+    let mut generated: Vec<u32> = Vec::new();
+
+    // prefill: one forward pass over the whole prompt
+    let t0 = Instant::now();
+    let mut next = sample(&forward(&model, &prompt_ids, &mut cache), args.temperature, args.top_p, &mut rng);
+    let prefill_ms = t0.elapsed().as_millis();
+    eprintln!("prefill: {} tokens in {prefill_ms} ms", prompt_ids.len());
+
+    // decode: one token per forward pass, until EOS or max_tokens
+    print!("{}", args.prompt);
+    let t0 = Instant::now();
+    for _ in 0..args.max_tokens {
+        if next == eos {
+            break;
+        }
+        generated.push(next);
+        print!("{}", tokenizer.decode(&[next], true).unwrap());
+        use std::io::Write as _;
+        std::io::stdout().flush().unwrap();
+        next = sample(
+            &forward(&model, &[next], &mut cache),
+            args.temperature,
+            args.top_p,
+            &mut rng,
+        );
+    }
+    println!();
+    eprintln!(
+        "decode: {} tokens in {:?} ({:.0} tok/s)",
+        generated.len(),
+        t0.elapsed(),
+        generated.len() as f64 / t0.elapsed().as_secs_f64()
+    );
+}
