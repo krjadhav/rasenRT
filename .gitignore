@@ -1,6 +1,7 @@
 /target
 .DS_Store
-.local
+.local/README.md
+.local/
 .agents
 .claude
 skills-lock.json
