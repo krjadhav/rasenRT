@@ -174,17 +174,33 @@ fn rms_norm(x: ArrayView1<f32>, w: ArrayView1<f32>, eps: f32) -> Array1<f32> {
     x.to_owned() * w.mapv(|v| v * scale)
 }
 
+/// Cos/sin pairs for positions `pos_start..pos_start + seq`, indexed
+/// `[s][i]` for channel pair `i`. The same values apply to Q and K in
+/// every layer, so `forward` builds this once instead of recomputing
+/// `powf`/`sin_cos` 2 * num_layers times per token.
+fn rope_table(seq: usize, head_dim: usize, pos_start: usize, theta: f32) -> Vec<Vec<(f32, f32)>> {
+    let half = head_dim / 2;
+    (0..seq)
+        .map(|s| {
+            let pos = pos_start + s;
+            (0..half)
+                .map(|i| {
+                    let freq = theta.powf(-(2.0 * i as f32) / head_dim as f32);
+                    (pos as f32 * freq).sin_cos()
+                })
+                .collect()
+        })
+        .collect()
+}
+
 /// In-place rotary position embedding on a [seq, n_heads, head_dim] tensor.
 /// Rotates (x[i], x[i + head_dim/2]) pairs — the rotate-half convention.
-fn rope(x: &mut Array3<f32>, pos_start: usize, theta: f32) {
+fn rope(x: &mut Array3<f32>, table: &[Vec<(f32, f32)>]) {
     let (seq, _, head_dim) = x.dim();
     let half = head_dim / 2;
     for s in 0..seq {
-        let pos = pos_start + s;
         for i in 0..half {
-            let freq = theta.powf(-(2.0 * i as f32) / head_dim as f32);
-            let angle = pos as f32 * freq;
-            let (sin, cos) = angle.sin_cos();
+            let (sin, cos) = table[s][i];
             for h in 0..x.dim().1 {
                 let a = x[[s, h, i]];
                 let b = x[[s, h, i + half]];
@@ -209,6 +225,8 @@ fn forward(model: &Model, tokens: &[u32], cache: &mut Cache) -> Array1<f32> {
     let pos = cache.len;
     assert!(pos + t <= cache.k[0].dim().1, "sequence longer than KV cache");
 
+    let rope_table = rope_table(t, head_dim, pos, c.rope_theta);
+
     // embed
     let mut x = Array2::<f32>::zeros((t, d));
     for (i, &tok) in tokens.iter().enumerate() {
@@ -225,8 +243,8 @@ fn forward(model: &Model, tokens: &[u32], cache: &mut Cache) -> Array1<f32> {
         let mut q = h.dot(&layer.q_proj.t()).into_shape_with_order((t, n_heads, head_dim)).unwrap();
         let mut k = h.dot(&layer.k_proj.t()).into_shape_with_order((t, n_kv, head_dim)).unwrap();
         let v = h.dot(&layer.v_proj.t()).into_shape_with_order((t, n_kv, head_dim)).unwrap();
-        rope(&mut q, pos, c.rope_theta);
-        rope(&mut k, pos, c.rope_theta);
+        rope(&mut q, &rope_table);
+        rope(&mut k, &rope_table);
 
         // write new k/v into the cache (positions pos..pos+t)
         for hh in 0..n_kv {
@@ -443,4 +461,115 @@ fn main() {
         t0.elapsed(),
         generated.len() as f64 / t0.elapsed().as_secs_f64()
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn filled(seq: usize, heads: usize, head_dim: usize) -> Array3<f32> {
+        Array3::from_shape_fn((seq, heads, head_dim), |(s, h, i)| {
+            ((s * 31 + h * 7 + i) as f32).sin()
+        })
+    }
+
+    #[test]
+    fn rope_at_position_zero_is_identity() {
+        let mut x = filled(1, 3, 64);
+        let orig = x.clone();
+        rope(&mut x, &rope_table(1, 64, 0, 10000.0));
+        assert_eq!(x, orig);
+    }
+
+    #[test]
+    fn rope_preserves_pair_norms() {
+        let mut x = filled(4, 9, 64);
+        let orig = x.clone();
+        rope(&mut x, &rope_table(4, 64, 17, 10000.0));
+        for s in 0..4 {
+            for h in 0..9 {
+                for i in 0..32 {
+                    let before = orig[[s, h, i]].powi(2) + orig[[s, h, i + 32]].powi(2);
+                    let after = x[[s, h, i]].powi(2) + x[[s, h, i + 32]].powi(2);
+                    assert!((before - after).abs() < 1e-5, "{before} vs {after}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn greedy_sample_is_argmax() {
+        let logits = Array1::from_vec(vec![0.1, 2.0, -1.0, 1.9]);
+        assert_eq!(sample(&logits, 0.0, 1.0, &mut rand::thread_rng()), 1);
+    }
+
+    #[test]
+    fn rope_table_matches_old_bitwise() {
+        // Q and K shapes, multi-token seq, non-zero start position.
+        for (seq, heads) in [(1, 9), (1, 3), (5, 9), (5, 3)] {
+            let mut via_table = filled(seq, heads, 64);
+            let mut via_old = via_table.clone();
+            rope(&mut via_table, &rope_table(seq, 64, 128, 10000.0));
+            rope_old(&mut via_old, 128, 10000.0);
+            assert_eq!(via_table, via_old, "seq={seq} heads={heads}");
+        }
+    }
+
+    /// Old per-call trig recomputation, kept only to measure against.
+    fn rope_old(x: &mut Array3<f32>, pos_start: usize, theta: f32) {
+        let (seq, _, head_dim) = x.dim();
+        let half = head_dim / 2;
+        for s in 0..seq {
+            let pos = pos_start + s;
+            for i in 0..half {
+                let freq = theta.powf(-(2.0 * i as f32) / head_dim as f32);
+                let (sin, cos) = (pos as f32 * freq).sin_cos();
+                for h in 0..x.dim().1 {
+                    let a = x[[s, h, i]];
+                    let b = x[[s, h, i + half]];
+                    x[[s, h, i]] = a * cos - b * sin;
+                    x[[s, h, i + half]] = a * sin + b * cos;
+                }
+            }
+        }
+    }
+
+    /// SmolLM2-135M decode shape: 30 layers, Q [1,9,64], K [1,3,64].
+    /// Run: cargo test --release rope_bench -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn rope_bench() {
+        const LAYERS: usize = 30;
+        const ITERS: usize = 20_000;
+        for trial in 0..5 {
+            let mut q = filled(1, 9, 64);
+            let mut k = filled(1, 3, 64);
+            let t0 = Instant::now();
+            for it in 0..ITERS {
+                for _ in 0..LAYERS {
+                    rope_old(&mut q, 128 + it % 8, 10000.0);
+                    rope_old(&mut k, 128 + it % 8, 10000.0);
+                }
+            }
+            let old = t0.elapsed();
+            let t0 = Instant::now();
+            for it in 0..ITERS {
+                let table = rope_table(1, 64, 128 + it % 8, 10000.0);
+                for _ in 0..LAYERS {
+                    rope(&mut q, &table);
+                    rope(&mut k, &table);
+                }
+            }
+            let new = t0.elapsed();
+            println!(
+                "trial {trial}: old {:?} ({:.0} ns/token) new {:?} ({:.0} ns/token) speedup {:.2}x checksum {}",
+                old,
+                old.as_nanos() as f64 / ITERS as f64,
+                new,
+                new.as_nanos() as f64 / ITERS as f64,
+                old.as_secs_f64() / new.as_secs_f64(),
+                q[[0, 0, 0]] + k[[0, 0, 0]]
+            );
+        }
+    }
 }
