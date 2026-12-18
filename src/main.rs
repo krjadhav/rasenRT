@@ -171,7 +171,26 @@ impl Cache {
 fn rms_norm(x: ArrayView1<f32>, w: ArrayView1<f32>, eps: f32) -> Array1<f32> {
     let ms = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
     let scale = 1.0 / (ms + eps).sqrt();
-    x.to_owned() * w.mapv(|v| v * scale)
+    // One allocation, scaled in place. The old form
+    // `x.to_owned() * w.mapv(|v| v * scale)` allocated a second buffer
+    // for the scaled weights and made an extra pass over it; this is
+    // called 2 * num_layers + 1 times per decode token. The multiply
+    // order `x * (w * scale)` is preserved, so results are bitwise
+    // identical (asserted in tests).
+    let mut out = x.to_owned();
+    match (out.as_slice_mut(), w.as_slice()) {
+        (Some(out), Some(w)) => {
+            for (o, wi) in out.iter_mut().zip(w) {
+                *o *= *wi * scale;
+            }
+        }
+        _ => {
+            for (o, wi) in out.iter_mut().zip(w.iter()) {
+                *o *= *wi * scale;
+            }
+        }
+    }
+    out
 }
 
 /// Cos/sin pairs for positions `pos_start..pos_start + seq`, indexed
@@ -531,6 +550,96 @@ mod tests {
                     x[[s, h, i + half]] = a * sin + b * cos;
                 }
             }
+        }
+    }
+
+    #[test]
+    fn rms_norm_matches_old_bitwise() {
+        // Decode hidden size (576), plus odd/small lengths, zero and
+        // large-magnitude inputs, and a non-contiguous row view like
+        // forward() passes.
+        for len in [1, 7, 64, 576] {
+            let x = Array1::from_shape_fn(len, |i| ((i * 37 % 101) as f32 - 50.0) / 7.0);
+            let w = Array1::from_shape_fn(len, |i| 0.5 + (i % 13) as f32 / 11.0);
+            assert_eq!(
+                rms_norm(x.view(), w.view(), 1e-5),
+                rms_norm_old(x.view(), w.view(), 1e-5),
+                "len={len}"
+            );
+        }
+        let zeros = Array1::<f32>::zeros(576);
+        let w = Array1::from_shape_fn(576, |i| 0.5 + (i % 13) as f32 / 11.0);
+        assert_eq!(
+            rms_norm(zeros.view(), w.view(), 1e-5),
+            rms_norm_old(zeros.view(), w.view(), 1e-5)
+        );
+        let big = Array1::from_shape_fn(576, |i| if i % 2 == 0 { 1e18 } else { -1e-18 });
+        assert_eq!(
+            rms_norm(big.view(), w.view(), 1e-5),
+            rms_norm_old(big.view(), w.view(), 1e-5)
+        );
+        let x2 = Array2::from_shape_fn((3, 576), |(r, i)| ((r * 576 + i) as f32).sin());
+        assert_eq!(
+            rms_norm(x2.row(1), w.view(), 1e-5),
+            rms_norm_old(x2.row(1), w.view(), 1e-5)
+        );
+    }
+
+    /// Old two-allocation implementation, kept only to measure against:
+    /// `x.to_owned()` plus `w.mapv(...)`, then an elementwise multiply.
+    fn rms_norm_old(x: ArrayView1<f32>, w: ArrayView1<f32>, eps: f32) -> Array1<f32> {
+        let ms = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
+        let scale = 1.0 / (ms + eps).sqrt();
+        x.to_owned() * w.mapv(|v| v * scale)
+    }
+
+    /// SmolLM2-135M decode shape: hidden 576, rms_norm called
+    /// 2 * 30 layers + 1 final = 61 times per token. Old/new order
+    /// alternates per trial to cancel ordering bias under noisy load.
+    /// Run: cargo test --release rms_norm_bench -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn rms_norm_bench() {
+        const CALLS_PER_TOKEN: usize = 61;
+        const ITERS: usize = 10_000;
+        let x = Array1::from_shape_fn(576, |i| ((i * 37 % 101) as f32 - 50.0) / 7.0);
+        let w = Array1::from_shape_fn(576, |i| 0.5 + (i % 13) as f32 / 11.0);
+        let run = |f: fn(ArrayView1<f32>, ArrayView1<f32>, f32) -> Array1<f32>| {
+            let mut acc = 0.0f32;
+            let t0 = Instant::now();
+            for _ in 0..ITERS {
+                for _ in 0..CALLS_PER_TOKEN {
+                    let y = f(x.view(), w.view(), 1e-5);
+                    acc += y[0] + y[575];
+                }
+            }
+            (t0.elapsed(), acc)
+        };
+        // Warm up allocator/code paths for both.
+        let _ = run(rms_norm_old);
+        let _ = run(rms_norm);
+        for trial in 0..7 {
+            let (old, new) = if trial % 2 == 0 {
+                let o = run(rms_norm_old);
+                let n = run(rms_norm);
+                (o, n)
+            } else {
+                let n = run(rms_norm);
+                let o = run(rms_norm_old);
+                (o, n)
+            };
+            assert_eq!(old.1, new.1, "checksum mismatch");
+            println!(
+                "trial {trial}: old {:?} ({:.0} ns/token, {:.0} ns/call) new {:?} ({:.0} ns/token, {:.0} ns/call) speedup {:.2}x checksum {}",
+                old.0,
+                old.0.as_nanos() as f64 / ITERS as f64,
+                old.0.as_nanos() as f64 / (ITERS * CALLS_PER_TOKEN) as f64,
+                new.0,
+                new.0.as_nanos() as f64 / ITERS as f64,
+                new.0.as_nanos() as f64 / (ITERS * CALLS_PER_TOKEN) as f64,
+                old.0.as_secs_f64() / new.0.as_secs_f64(),
+                old.1
+            );
         }
     }
 
