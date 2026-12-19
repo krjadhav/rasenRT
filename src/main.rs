@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use ndarray::{Array1, Array2, Array3, ArrayView1, s};
+use ndarray::{Array1, Array2, Array3, ArrayView1, ArrayView2, ArrayViewMut2, s};
 use rand::Rng;
 use safetensors::tensor::{SafeTensors, TensorView};
 
@@ -193,6 +193,33 @@ fn rms_norm(x: ArrayView1<f32>, w: ArrayView1<f32>, eps: f32) -> Array1<f32> {
     out
 }
 
+/// SwiGLU activation in place: `gate = silu(gate) * up`, elementwise.
+///
+/// `gate` is the gate_proj matmul output, owned by `forward` and dead
+/// after this, so writing into it removes the two extra buffers the
+/// old expression allocated per layer per token
+/// (`gate.mapv(silu)` plus the `* up` product) and one pass over the
+/// intermediate vector. The arithmetic order
+/// `(v * (1 / (1 + exp(-v)))) * up` is preserved exactly, so results
+/// are bitwise identical (asserted in tests).
+fn silu_mul(mut gate: ArrayViewMut2<f32>, up: ArrayView2<f32>) {
+    assert_eq!(gate.shape(), up.shape());
+    match (gate.as_slice_mut(), up.as_slice()) {
+        (Some(gate), Some(up)) => {
+            for (g, u) in gate.iter_mut().zip(up) {
+                let v = *g;
+                *g = (v * (1.0 / (1.0 + (-v).exp()))) * *u;
+            }
+        }
+        _ => {
+            for (g, u) in gate.iter_mut().zip(up.iter()) {
+                let v = *g;
+                *g = (v * (1.0 / (1.0 + (-v).exp()))) * *u;
+            }
+        }
+    }
+}
+
 /// Cos/sin pairs for positions `pos_start..pos_start + seq`, indexed
 /// `[s][i]` for channel pair `i`. The same values apply to Q and K in
 /// every layer, so `forward` builds this once instead of recomputing
@@ -316,9 +343,10 @@ fn forward(model: &Model, tokens: &[u32], cache: &mut Cache) -> Array1<f32> {
                 c.rms_norm_eps,
             ));
         }
-        let gate = h.dot(&layer.gate_proj.t());
+        let mut gate = h.dot(&layer.gate_proj.t());
         let up = h.dot(&layer.up_proj.t());
-        let mlp = (gate.mapv(|v| v * (1.0 / (1.0 + (-v).exp()))) * up).dot(&layer.down_proj.t());
+        silu_mul(gate.view_mut(), up.view());
+        let mlp = gate.dot(&layer.down_proj.t());
         x += &mlp;
     }
     cache.len = pos + t;
@@ -637,6 +665,167 @@ mod tests {
                 new.0,
                 new.0.as_nanos() as f64 / ITERS as f64,
                 new.0.as_nanos() as f64 / (ITERS * CALLS_PER_TOKEN) as f64,
+                old.0.as_secs_f64() / new.0.as_secs_f64(),
+                old.1
+            );
+        }
+    }
+
+    #[test]
+    fn silu_mul_matches_old_bitwise() {
+        // Decode shape [1, 1536], a prefill-like [5, 1536], and odd
+        // shapes. Compare bit patterns, not just ==, so -0.0 and NaN
+        // results must match too.
+        for (rows, cols) in [(1, 1536), (5, 1536), (3, 7), (1, 1)] {
+            let gate = Array2::from_shape_fn((rows, cols), |(r, i)| {
+                (((r * cols + i) * 37 % 101) as f32 - 50.0) / 7.0
+            });
+            let up = Array2::from_shape_fn((rows, cols), |(r, i)| {
+                (((r * cols + i) * 53 % 89) as f32 - 44.0) / 9.0
+            });
+            let expected = swiglu_old(&gate, &up);
+            let mut got = gate.clone();
+            silu_mul(got.view_mut(), up.view());
+            assert!(
+                got.iter().zip(expected.iter()).all(|(a, b)| a.to_bits() == b.to_bits()),
+                "shape=({rows}, {cols})"
+            );
+        }
+        // Edge magnitudes: zeros (both signs), tiny/huge, the exp
+        // overflow region, and infinities, against zero/negative up.
+        let gate = Array2::from_shape_vec(
+            (1, 12),
+            vec![
+                0.0, -0.0, 1e-18, -1e-18, 1e18, -1e18, 88.0, -88.0, 100.0, -100.0,
+                f32::INFINITY, f32::NEG_INFINITY,
+            ],
+        )
+        .unwrap();
+        let up = Array2::from_shape_vec(
+            (1, 12),
+            vec![1.0, -1.0, 0.0, -0.0, 1e18, -1e18, 2.5, -2.5, 1.0, 1.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let expected = swiglu_old(&gate, &up);
+        let mut got = gate.clone();
+        silu_mul(got.view_mut(), up.view());
+        assert!(
+            got.iter().zip(expected.iter()).all(|(a, b)| a.to_bits() == b.to_bits()),
+            "edge values: {got:?} vs {expected:?}"
+        );
+        // Non-contiguous views (strided columns), exercising the
+        // iterator fallback.
+        let gate_big = Array2::from_shape_fn((2, 3072), |(r, i)| {
+            (((r * 3072 + i) * 37 % 101) as f32 - 50.0) / 7.0
+        });
+        let up_big = Array2::from_shape_fn((2, 3072), |(r, i)| {
+            (((r * 3072 + i) * 53 % 89) as f32 - 44.0) / 9.0
+        });
+        let expected = gate_big
+            .slice(s![.., ..;2])
+            .to_owned()
+            .mapv(|v| v * (1.0 / (1.0 + (-v).exp())))
+            * up_big.slice(s![.., ..;2]).to_owned();
+        let mut gate_mut = gate_big.clone();
+        silu_mul(
+            gate_mut.slice_mut(s![.., ..;2]),
+            up_big.slice(s![.., ..;2]),
+        );
+        let got = gate_mut.slice(s![.., ..;2]);
+        assert!(
+            got.iter().zip(expected.iter()).all(|(a, b)| a.to_bits() == b.to_bits()),
+            "non-contiguous"
+        );
+        // Odd columns of gate_big must be untouched.
+        assert_eq!(gate_mut.slice(s![.., 1..;2]), gate_big.slice(s![.., 1..;2]));
+    }
+
+    /// Old SwiGLU expression from forward(), kept only to measure
+    /// against: allocates the silu buffer (`mapv`) and the product
+    /// buffer (`* up`) on top of the gate buffer itself.
+    fn swiglu_old(gate: &Array2<f32>, up: &Array2<f32>) -> Array2<f32> {
+        gate.mapv(|v| v * (1.0 / (1.0 + (-v).exp()))) * up
+    }
+
+    /// SmolLM2-135M decode shape: intermediate 1536, t=1, 30 layers
+    /// per token. The gate buffer is already owned by forward() (it
+    /// is the gate_proj matmul output, discarded after use), so the
+    /// new side mutates pre-made gate copies from a pool and the
+    /// pool reset is untimed; the old side gets the same reset so
+    /// both start with equally warm gate buffers, as in forward()
+    /// where gate was just written by the matmul. Old/new order
+    /// alternates per trial to cancel ordering bias under noisy load.
+    /// Run: cargo test --release swiglu_bench -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn swiglu_bench() {
+        const LAYERS: usize = 30;
+        const TOKENS_PER_BATCH: usize = 10;
+        const BATCHES: usize = 500; // 5,000 tokens per trial
+        let gate = Array2::from_shape_fn((1, 1536), |(_, i)| {
+            ((i * 37 % 101) as f32 - 50.0) / 7.0
+        });
+        let up = Array2::from_shape_fn((1, 1536), |(_, i)| {
+            ((i * 53 % 89) as f32 - 44.0) / 9.0
+        });
+        let mut pool: Vec<Array2<f32>> =
+            (0..LAYERS * TOKENS_PER_BATCH).map(|_| gate.clone()).collect();
+        let reset = |pool: &mut Vec<Array2<f32>>| {
+            for buf in pool.iter_mut() {
+                buf.assign(&gate);
+            }
+        };
+        let run_old = |pool: &mut Vec<Array2<f32>>| {
+            let mut acc = 0.0f32;
+            let mut elapsed = std::time::Duration::ZERO;
+            for _ in 0..BATCHES {
+                reset(pool);
+                let t0 = Instant::now();
+                for buf in pool.iter() {
+                    let y = swiglu_old(buf, &up);
+                    acc += y[[0, 0]] + y[[0, 1535]];
+                }
+                elapsed += t0.elapsed();
+            }
+            (elapsed, acc)
+        };
+        let run_new = |pool: &mut Vec<Array2<f32>>| {
+            let mut acc = 0.0f32;
+            let mut elapsed = std::time::Duration::ZERO;
+            for _ in 0..BATCHES {
+                reset(pool);
+                let t0 = Instant::now();
+                for buf in pool.iter_mut() {
+                    silu_mul(buf.view_mut(), up.view());
+                    acc += buf[[0, 0]] + buf[[0, 1535]];
+                }
+                elapsed += t0.elapsed();
+            }
+            (elapsed, acc)
+        };
+        // Warm up allocator/code paths for both.
+        let _ = run_old(&mut pool);
+        let _ = run_new(&mut pool);
+        let tokens = (TOKENS_PER_BATCH * BATCHES) as f64;
+        for trial in 0..7 {
+            let (old, new) = if trial % 2 == 0 {
+                let o = run_old(&mut pool);
+                let n = run_new(&mut pool);
+                (o, n)
+            } else {
+                let n = run_new(&mut pool);
+                let o = run_old(&mut pool);
+                (o, n)
+            };
+            assert_eq!(old.1.to_bits(), new.1.to_bits(), "checksum mismatch");
+            println!(
+                "trial {trial}: old {:?} ({:.0} ns/token, {:.0} ns/call) new {:?} ({:.0} ns/token, {:.0} ns/call) speedup {:.3}x checksum {}",
+                old.0,
+                old.0.as_nanos() as f64 / tokens,
+                old.0.as_nanos() as f64 / (tokens * LAYERS as f64),
+                new.0,
+                new.0.as_nanos() as f64 / tokens,
+                new.0.as_nanos() as f64 / (tokens * LAYERS as f64),
                 old.0.as_secs_f64() / new.0.as_secs_f64(),
                 old.1
             );
