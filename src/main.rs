@@ -261,6 +261,47 @@ fn dot(a: ArrayView1<f32>, b: ArrayView1<f32>) -> f32 {
     a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
 }
 
+/// One attention head: softmax(q·K[0..upto] * scale) · V[0..upto],
+/// written into `out` (length head_dim, overwritten).
+///
+/// The old inline version allocated three buffers per head per token
+/// — a `scores` Vec, an `exps` Vec collected from it, and a zeroed
+/// `out` Array1 that was then copied into `attn` — i.e. 3 * 9 heads
+/// * 30 layers = 810 allocations per decode token at SmolLM2-135M
+/// shape, before any arithmetic. Here scores are transformed into
+/// exps in place in a caller-owned scratch Vec reused across heads
+/// and layers, and the weighted V sum accumulates directly into the
+/// caller's `attn` row segment. Arithmetic order is unchanged
+/// (same dot order, same max/exp/sum order, same j-outer
+/// accumulation), so results are bitwise identical (asserted in
+/// tests).
+fn attend_head(
+    q_h: ArrayView1<f32>,
+    k: ArrayView2<f32>, // [max_len, head_dim] for this KV head
+    v: ArrayView2<f32>, // [max_len, head_dim] for this KV head
+    upto: usize,
+    scale: f32,
+    scratch: &mut Vec<f32>,
+    out: &mut [f32],
+) {
+    scratch.clear();
+    for j in 0..upto {
+        scratch.push(dot(q_h, k.row(j)) * scale);
+    }
+    let max = scratch.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    for s in scratch.iter_mut() {
+        *s = (*s - max).exp();
+    }
+    let sum: f32 = scratch.iter().sum();
+    out.fill(0.0);
+    for (j, e) in scratch.iter().enumerate() {
+        let a = e / sum;
+        for (o, vj) in out.iter_mut().zip(v.row(j).iter()) {
+            *o += a * *vj;
+        }
+    }
+}
+
 fn forward(model: &Model, tokens: &[u32], cache: &mut Cache) -> Array1<f32> {
     let c = &model.config;
     let t = tokens.len();
@@ -279,9 +320,17 @@ fn forward(model: &Model, tokens: &[u32], cache: &mut Cache) -> Array1<f32> {
         x.row_mut(i).assign(&model.embed.row(tok as usize));
     }
 
+    // Scratch reused across layers: `h` is fully overwritten by the
+    // rms_norm assigns below, `attn` is re-zeroed per layer because
+    // attend_head accumulates into it, and `scores` grows once to the
+    // longest KV length seen. Hoisting these out of the layer loop
+    // removes two more allocations per layer per token.
+    let mut h = Array2::<f32>::zeros((t, d));
+    let mut attn = Array2::<f32>::zeros((t, d));
+    let mut scores: Vec<f32> = Vec::new();
+
     for (li, layer) in model.layers.iter().enumerate() {
         // --- attention block ---
-        let mut h = Array2::<f32>::zeros((t, d));
         for i in 0..t {
             h.row_mut(i)
                 .assign(&rms_norm(x.row(i), layer.input_layernorm.view(), c.rms_norm_eps));
@@ -306,31 +355,24 @@ fn forward(model: &Model, tokens: &[u32], cache: &mut Cache) -> Array1<f32> {
 
         // naive attention: every query attends to cache[0 .. pos+s].
         // The cache only holds positions <= the query's own, so no causal mask is needed.
-        let mut attn = Array2::<f32>::zeros((t, d));
+        attn.fill(0.0);
         let group = n_heads / n_kv;
         let scale = 1.0 / (head_dim as f32).sqrt();
         for s in 0..t {
             let upto = pos + s + 1;
             for hh in 0..n_heads {
                 let kvh = hh / group;
-                let q_h = q.slice(s![s, hh, ..]);
-                let mut scores = Vec::with_capacity(upto);
-                for j in 0..upto {
-                    scores.push(dot(q_h, cache.k[li].slice(s![kvh, j, ..])) * scale);
-                }
-                let max = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-                let exps: Vec<f32> = scores.iter().map(|v| (v - max).exp()).collect();
-                let sum: f32 = exps.iter().sum();
-                let mut out = Array1::<f32>::zeros(head_dim);
-                for (j, e) in exps.iter().enumerate() {
-                    let a = e / sum;
-                    let v_j = cache.v[li].slice(s![kvh, j, ..]);
-                    for d_i in 0..head_dim {
-                        out[d_i] += a * v_j[d_i];
-                    }
-                }
-                attn.slice_mut(s![s, hh * head_dim..(hh + 1) * head_dim])
-                    .assign(&out);
+                let mut row = attn.row_mut(s);
+                let row = row.as_slice_mut().expect("attn row is contiguous");
+                attend_head(
+                    q.slice(s![s, hh, ..]),
+                    cache.k[li].slice(s![kvh, .., ..]),
+                    cache.v[li].slice(s![kvh, .., ..]),
+                    upto,
+                    scale,
+                    &mut scores,
+                    &mut row[hh * head_dim..(hh + 1) * head_dim],
+                );
             }
         }
         x += &attn.dot(&layer.o_proj.t());
@@ -868,6 +910,178 @@ mod tests {
                 old.as_secs_f64() / new.as_secs_f64(),
                 q[[0, 0, 0]] + k[[0, 0, 0]]
             );
+        }
+    }
+
+    /// Old per-head implementation, kept only to measure against:
+    /// fresh `scores` Vec, `exps` collected into a second Vec, and a
+    /// zeroed `out` Array1 per head.
+    fn attend_head_old(
+        q_h: ArrayView1<f32>,
+        k: ArrayView2<f32>,
+        v: ArrayView2<f32>,
+        upto: usize,
+        scale: f32,
+    ) -> Array1<f32> {
+        let head_dim = q_h.len();
+        let mut scores = Vec::with_capacity(upto);
+        for j in 0..upto {
+            scores.push(dot(q_h, k.row(j)) * scale);
+        }
+        let max = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let exps: Vec<f32> = scores.iter().map(|v| (v - max).exp()).collect();
+        let sum: f32 = exps.iter().sum();
+        let mut out = Array1::<f32>::zeros(head_dim);
+        for (j, e) in exps.iter().enumerate() {
+            let a = e / sum;
+            let v_j = v.row(j);
+            for d_i in 0..head_dim {
+                out[d_i] += a * v_j[d_i];
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn attend_head_matches_old_bitwise() {
+        // Decode head_dim 64 at several KV lengths (incl. upto < rows,
+        // as mid-prefill), an odd head_dim, uniform scores (zero q),
+        // and scores large enough that most exps underflow to 0.
+        // Compare bit patterns so -0.0/NaN must match too. The scratch
+        // Vec and out slice start full of junk and are reused across
+        // calls with shrinking `upto`, to prove no stale state leaks.
+        let mut scratch: Vec<f32> = vec![123.0; 512];
+        for (head_dim, rows, upto, q_scale) in [
+            (64, 128, 1, 1.0f32),
+            (64, 128, 128, 1.0),
+            (64, 128, 37, 1.0),
+            (64, 16, 16, 0.0),
+            (64, 64, 64, 100.0),
+            (7, 9, 9, 1.0),
+            (1, 3, 2, 1.0),
+        ] {
+            let q = Array1::from_shape_fn(head_dim, |i| {
+                (((i * 37 % 101) as f32 - 50.0) / 7.0) * q_scale
+            });
+            let k = Array2::from_shape_fn((rows, head_dim), |(r, i)| {
+                (((r * head_dim + i) * 53 % 89) as f32 - 44.0) / 9.0
+            });
+            let v = Array2::from_shape_fn((rows, head_dim), |(r, i)| {
+                (((r * head_dim + i) * 29 % 83) as f32 - 41.0) / 11.0
+            });
+            let scale = 1.0 / (head_dim as f32).sqrt();
+            let expected = attend_head_old(q.view(), k.view(), v.view(), upto, scale);
+            let mut out = vec![-999.0f32; head_dim];
+            attend_head(q.view(), k.view(), v.view(), upto, scale, &mut scratch, &mut out);
+            assert!(
+                out.iter().zip(expected.iter()).all(|(a, b)| a.to_bits() == b.to_bits()),
+                "head_dim={head_dim} rows={rows} upto={upto} q_scale={q_scale}"
+            );
+        }
+    }
+
+    /// SmolLM2-135M decode shape: 9 heads x 30 layers = 270 head
+    /// calls per token, head_dim 64, 3 KV heads. K/V buffers are
+    /// distinct per (layer, kv head) so the working set resembles a
+    /// real decode step rather than one cache-hot buffer. Three
+    /// sides per trial — old, new, and old again as an
+    /// identical-code control for the noise floor — with the order
+    /// rotated per trial. Run:
+    /// cargo test --release attend_bench -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn attend_bench() {
+        const LAYERS: usize = 30;
+        const HEADS: usize = 9;
+        const KV_HEADS: usize = 3;
+        const HEAD_DIM: usize = 64;
+        let scale = 1.0 / (HEAD_DIM as f32).sqrt();
+        for (kv_len, tokens) in [(16usize, 400usize), (128, 100), (512, 25)] {
+            let qs: Vec<Array1<f32>> = (0..HEADS)
+                .map(|h| {
+                    Array1::from_shape_fn(HEAD_DIM, |i| {
+                        (((h * HEAD_DIM + i) * 37 % 101) as f32 - 50.0) / 7.0
+                    })
+                })
+                .collect();
+            let cache: Vec<(Array2<f32>, Array2<f32>)> = (0..LAYERS * KV_HEADS)
+                .map(|n| {
+                    let mk = |seed: usize| {
+                        Array2::from_shape_fn((kv_len, HEAD_DIM), |(r, i)| {
+                            (((n * kv_len * HEAD_DIM + r * HEAD_DIM + i) * seed % 89) as f32
+                                - 44.0)
+                                / 9.0
+                        })
+                    };
+                    (mk(53), mk(29))
+                })
+                .collect();
+            let run_old = |cache: &Vec<(Array2<f32>, Array2<f32>)>| {
+                let mut acc = 0.0f32;
+                let t0 = Instant::now();
+                for _ in 0..tokens {
+                    for li in 0..LAYERS {
+                        for hh in 0..HEADS {
+                            let (k, v) = &cache[li * KV_HEADS + hh / (HEADS / KV_HEADS)];
+                            let out = attend_head_old(qs[hh].view(), k.view(), v.view(), kv_len, scale);
+                            acc += out[0] + out[HEAD_DIM - 1];
+                        }
+                    }
+                }
+                (t0.elapsed(), acc)
+            };
+            let run_new = |cache: &Vec<(Array2<f32>, Array2<f32>)>| {
+                let mut acc = 0.0f32;
+                let mut scratch: Vec<f32> = Vec::new();
+                let mut out = vec![0.0f32; HEAD_DIM];
+                let t0 = Instant::now();
+                for _ in 0..tokens {
+                    for li in 0..LAYERS {
+                        for hh in 0..HEADS {
+                            let (k, v) = &cache[li * KV_HEADS + hh / (HEADS / KV_HEADS)];
+                            attend_head(
+                                qs[hh].view(),
+                                k.view(),
+                                v.view(),
+                                kv_len,
+                                scale,
+                                &mut scratch,
+                                &mut out,
+                            );
+                            acc += out[0] + out[HEAD_DIM - 1];
+                        }
+                    }
+                }
+                (t0.elapsed(), acc)
+            };
+            // Warm up allocator/code paths for both.
+            let _ = run_old(&cache);
+            let _ = run_new(&cache);
+            for trial in 0..5 {
+                // Rotate which side runs first/middle/last.
+                let sides: [&str; 3] = match trial % 3 {
+                    0 => ["old", "new", "ctl"],
+                    1 => ["new", "ctl", "old"],
+                    _ => ["ctl", "old", "new"],
+                };
+                let mut res: [Option<(std::time::Duration, f32)>; 3] = [None, None, None];
+                for side in sides {
+                    let r = if side == "new" { run_new(&cache) } else { run_old(&cache) };
+                    res[match side { "old" => 0, "new" => 1, _ => 2 }] = Some(r);
+                }
+                let (old, new, ctl) = (res[0].unwrap(), res[1].unwrap(), res[2].unwrap());
+                assert_eq!(old.1.to_bits(), new.1.to_bits(), "checksum mismatch");
+                assert_eq!(old.1.to_bits(), ctl.1.to_bits(), "control checksum mismatch");
+                let per_token = |d: std::time::Duration| d.as_nanos() as f64 / tokens as f64;
+                println!(
+                    "kv={kv_len} trial {trial}: old {:.0} ns/token new {:.0} ns/token speedup {:.3}x control(old/old) {:.3}x checksum {}",
+                    per_token(old.0),
+                    per_token(new.0),
+                    old.0.as_secs_f64() / new.0.as_secs_f64(),
+                    old.0.as_secs_f64() / ctl.0.as_secs_f64(),
+                    old.1
+                );
+            }
         }
     }
 }
