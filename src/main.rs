@@ -422,27 +422,108 @@ fn sample(logits: &Array1<f32>, temperature: f32, top_p: f32, rng: &mut impl Rng
     for p in probs.iter_mut() {
         p.1 /= total;
     }
-    probs.sort_by(|a, b| b.1.total_cmp(&a.1));
-
-    // nucleus: keep the smallest prefix whose cumulative probability exceeds top_p
-    let mut kept: Vec<(u32, f32)> = Vec::new();
-    let mut cum = 0.0;
-    for p in probs {
-        kept.push(p);
-        cum += p.1;
-        if cum >= top_p {
-            break;
-        }
-    }
+    // nucleus: keep the smallest prefix whose cumulative probability
+    // reaches top_p, without fully sorting the whole vocabulary
+    let kept_len = nucleus_len(&mut probs, top_p);
+    let kept = &probs[..kept_len];
     let kept_total: f32 = kept.iter().map(|(_, p)| p).sum();
     let mut roll: f32 = rng.gen::<f32>() * kept_total;
-    for (id, p) in kept {
+    for &(id, p) in kept {
         roll -= p;
         if roll <= 0.0 {
             return id;
         }
     }
     kept_fallback(logits)
+}
+
+/// Reorder `probs` so its first `k` entries are the top-p nucleus in
+/// descending-probability order, and return `k`.
+///
+/// This must produce exactly the prefix the previous implementation
+/// kept: a stable sort of the full vocabulary by descending
+/// probability, walked until the cumulative probability reached
+/// `top_p`. A stable sort breaks probability ties by ascending token
+/// id (the input order), so making that tie-break explicit in the
+/// comparator turns the order into a total order (ids are unique).
+/// Partial selection under a total order therefore yields the
+/// identical prefix — same ids, same order — not just the same set,
+/// and `cum` accumulates in the same order, so the stopping point is
+/// bitwise identical too. That includes the degenerate cases: a NaN
+/// `top_p` or NaN probabilities never satisfy `cum >= top_p`, so
+/// everything is kept, exactly as the full-sort walk did.
+///
+/// Selection proceeds in chunks: `select_nth_unstable` pulls the
+/// next chunk of largest remaining entries to the front of the
+/// unkept suffix, only that chunk is sorted, and the cumulative walk
+/// resumes. Chunk sizes adapt to a lower bound on the entries still
+/// needed (see below), so a typical nucleus (tens to hundreds of
+/// tokens out of ~49k) costs one linear selection plus a tiny sort
+/// instead of an O(vocab log vocab) sort, while a nucleus of tens of
+/// thousands still only sorts roughly the kept prefix, in pieces.
+/// Once over half the vocabulary is kept, sorting the remainder
+/// outright is cheaper than more selections over the suffix.
+/// The same applies up front when the nucleus is provably large:
+/// every kept probability is at most `p_max`, so reaching `top_p`
+/// needs at least `top_p / p_max` entries; if that lower bound is
+/// already a large fraction of the vocabulary, one full
+/// `sort_unstable` (same total order, same prefix) beats selecting
+/// chunk after chunk. This is only a strategy choice — every path
+/// returns the identical prefix.
+fn nucleus_len(probs: &mut [(u32, f32)], top_p: f32) -> usize {
+    fn cmp(a: &(u32, f32), b: &(u32, f32)) -> std::cmp::Ordering {
+        b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+    }
+    let n = probs.len();
+    let p_max = probs.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max);
+    if p_max > 0.0 && top_p / p_max > (n / 8) as f32 {
+        probs.sort_unstable_by(cmp);
+        let mut cum = 0.0f32;
+        for i in 0..n {
+            cum += probs[i].1;
+            if cum >= top_p {
+                return i + 1;
+            }
+        }
+        return n;
+    }
+    let mut kept = 0;
+    let mut cum = 0.0f32;
+    let mut chunk = 256usize;
+    while kept < n {
+        let remaining = n - kept;
+        let take = if kept > n / 2 {
+            remaining
+        } else {
+            chunk.min(remaining)
+        };
+        if take < remaining {
+            probs[kept..].select_nth_unstable_by(take - 1, cmp);
+        }
+        probs[kept..kept + take].sort_unstable_by(cmp);
+        for i in kept..kept + take {
+            cum += probs[i].1;
+            if cum >= top_p {
+                return i + 1;
+            }
+        }
+        kept += take;
+        // Size the next chunk from a lower bound on how many more
+        // entries are needed: each remaining probability is at most
+        // the last one kept, so reaching top_p needs at least
+        // (top_p - cum) / p_last more. Clamp so a weak bound (flat
+        // tail) neither stalls in tiny chunks nor sorts a huge
+        // overshoot. NaN cum/p_last yields 0, clamped to the floor;
+        // the walk then simply keeps everything, as before.
+        let p_last = probs[kept - 1].1;
+        let bound = if p_last > 0.0 {
+            ((top_p - cum) / p_last).ceil() as usize
+        } else {
+            usize::MAX
+        };
+        chunk = bound.clamp(1024, 16384);
+    }
+    n
 }
 
 fn kept_fallback(logits: &Array1<f32>) -> u32 {
@@ -1084,4 +1165,256 @@ mod tests {
             }
         }
     }
+
+    /// Old full-sort sampling, kept only as the equivalence reference
+    /// and bench baseline for `nucleus_len`.
+    fn sample_old(logits: &Array1<f32>, temperature: f32, top_p: f32, rng: &mut impl Rng) -> u32 {
+        if temperature <= 0.0 {
+            return logits
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                .unwrap()
+                .0 as u32;
+        }
+        let scaled: Vec<f32> = logits.iter().map(|v| v / temperature).collect();
+        let max = scaled.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let mut probs: Vec<(u32, f32)> = scaled
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (i as u32, (v - max).exp()))
+            .collect();
+        let total: f32 = probs.iter().map(|(_, p)| p).sum();
+        for p in probs.iter_mut() {
+            p.1 /= total;
+        }
+        probs.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let mut kept: Vec<(u32, f32)> = Vec::new();
+        let mut cum = 0.0;
+        for p in probs {
+            kept.push(p);
+            cum += p.1;
+            if cum >= top_p {
+                break;
+            }
+        }
+        let kept_total: f32 = kept.iter().map(|(_, p)| p).sum();
+        let mut roll: f32 = rng.gen::<f32>() * kept_total;
+        for (id, p) in kept {
+            roll -= p;
+            if roll <= 0.0 {
+                return id;
+            }
+        }
+        kept_fallback(logits)
+    }
+
+    fn probs_of(logits: &Array1<f32>, temperature: f32) -> Vec<(u32, f32)> {
+        let scaled: Vec<f32> = logits.iter().map(|v| v / temperature).collect();
+        let max = scaled.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let mut probs: Vec<(u32, f32)> = scaled
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (i as u32, (v - max).exp()))
+            .collect();
+        let total: f32 = probs.iter().map(|(_, p)| p).sum();
+        for p in probs.iter_mut() {
+            p.1 /= total;
+        }
+        probs
+    }
+
+    fn nucleus_old(probs: &[(u32, f32)], top_p: f32) -> Vec<(u32, f32)> {
+        let mut sorted = probs.to_vec();
+        // Stable sort, as the old code did: ties keep ascending id.
+        sorted.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let mut kept = Vec::new();
+        let mut cum = 0.0;
+        for p in sorted {
+            kept.push(p);
+            cum += p.1;
+            if cum >= top_p {
+                break;
+            }
+        }
+        kept
+    }
+
+    /// Deterministic xorshift64* in [0, 1) for test data.
+    fn test_rng(seed: u64) -> impl FnMut() -> f32 {
+        let mut s = seed | 1;
+        move || {
+            s ^= s >> 12;
+            s ^= s << 25;
+            s ^= s >> 27;
+            let x = s.wrapping_mul(0x2545_F491_4F6C_DD1D);
+            (x >> 40) as f32 / (1u32 << 24) as f32
+        }
+    }
+
+    fn logits_case(kind: &str, n: usize, seed: u64) -> Array1<f32> {
+        let mut rnd = test_rng(seed);
+        Array1::from_shape_fn(n, |i| match kind {
+            // Sum of uniforms: roughly normal, sd ~1.15.
+            "normal" => (rnd() + rnd() + rnd() + rnd() - 2.0) * 2.0,
+            "flat" => (rnd() - 0.5) * 0.02,
+            // Only 5 distinct values: ties everywhere, including at
+            // the nucleus boundary.
+            "quantized" => ((rnd() * 5.0) as i32 - 2) as f32,
+            "uniform" => 1.25,
+            "peaked" => {
+                if i == n / 3 {
+                    20.0
+                } else {
+                    -5.0 + rnd()
+                }
+            }
+            "two-max" => {
+                if i == 1 || i + 2 == n {
+                    3.0
+                } else {
+                    rnd() - 2.0
+                }
+            }
+            _ => unreachable!(),
+        })
+    }
+
+    #[test]
+    fn sample_matches_old_exactly() {
+        use rand::SeedableRng;
+        let mut cases: Vec<(String, Array1<f32>)> = Vec::new();
+        for n in [1usize, 2, 3, 17, 63, 64, 65, 100, 1000] {
+            for kind in ["normal", "flat", "quantized", "uniform", "peaked", "two-max"] {
+                cases.push((
+                    format!("{kind}/n={n}"),
+                    logits_case(kind, n, 0x1234 + n as u64),
+                ));
+            }
+        }
+        for kind in ["normal", "flat", "quantized", "uniform"] {
+            cases.push((format!("{kind}/n=49152"), logits_case(kind, 49152, 99)));
+        }
+        cases.push((
+            "nan-mixed".into(),
+            Array1::from_vec(vec![f32::NAN, 1.0, f32::NAN, 2.0, f32::NEG_INFINITY, 0.5]),
+        ));
+        cases.push(("all-nan".into(), Array1::from_vec(vec![f32::NAN; 7])));
+        cases.push((
+            "inf".into(),
+            Array1::from_vec(vec![1.0, f32::INFINITY, 2.0, f32::INFINITY]),
+        ));
+        cases.push((
+            "neg-inf-mixed".into(),
+            Array1::from_vec(vec![f32::NEG_INFINITY, 0.0, f32::NEG_INFINITY, -1.0]),
+        ));
+
+        for (name, logits) in &cases {
+            for temperature in [0.05f32, 0.8, 1.0, 2.0, 100.0] {
+                let probs = probs_of(logits, temperature);
+                for top_p in [-1.0f32, 0.0, 0.5, 0.9, 0.99, 1.0, 1.5, f32::NAN] {
+                    // Nucleus prefix must match bitwise: same ids in
+                    // the same order, same probability bit patterns.
+                    let expected = nucleus_old(&probs, top_p);
+                    let mut got = probs.clone();
+                    let k = nucleus_len(&mut got, top_p);
+                    assert_eq!(
+                        k,
+                        expected.len(),
+                        "{name} temp={temperature} top_p={top_p}"
+                    );
+                    assert!(
+                        got[..k]
+                            .iter()
+                            .zip(&expected)
+                            .all(|(a, b)| a.0 == b.0 && a.1.to_bits() == b.1.to_bits()),
+                        "{name} temp={temperature} top_p={top_p}: prefix differs"
+                    );
+                    // And the chosen token must match for identical
+                    // RNG streams.
+                    let draws = if logits.len() > 10_000 { 2 } else { 50 };
+                    let mut rng_new = rand::rngs::StdRng::seed_from_u64(42);
+                    let mut rng_old = rand::rngs::StdRng::seed_from_u64(42);
+                    for draw in 0..draws {
+                        assert_eq!(
+                            sample(logits, temperature, top_p, &mut rng_new),
+                            sample_old(logits, temperature, top_p, &mut rng_old),
+                            "{name} temp={temperature} top_p={top_p} draw={draw}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// SmolLM2-135M vocab (49152), temperature 0.8, top_p 0.9, over
+    /// synthetic logit distributions from peaked to uniform (the
+    /// uniform case is the worst case for partial selection: the
+    /// nucleus is 90% of the vocab). Whole `sample()` is timed, so
+    /// the exp/normalise pass and allocations both sides share are
+    /// included; only the sort-vs-select difference varies. Three
+    /// sides per trial — old, new, old again as identical-code
+    /// control — order rotated per trial, identical RNG seeds, token
+    /// checksum asserted equal. Same logits every rep (cache-hot;
+    /// real decode logits are fresh each token, equally for both).
+    /// Run: cargo test --release sample_bench -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn sample_bench() {
+        use rand::SeedableRng;
+        const VOCAB: usize = 49152;
+        const REPS: usize = 100;
+        let scenarios: Vec<(&str, Array1<f32>)> = vec![
+            ("normal-x6", logits_case("normal", VOCAB, 7) * 6.0),
+            ("normal-x3", logits_case("normal", VOCAB, 7) * 3.0),
+            ("normal-x1", logits_case("normal", VOCAB, 7)),
+            ("normal-x0.25", logits_case("normal", VOCAB, 7) * 0.25),
+            ("uniform", logits_case("uniform", VOCAB, 7)),
+        ];
+        for (name, logits) in &scenarios {
+            let probs = probs_of(logits, 0.8);
+            let kept = nucleus_old(&probs, 0.9).len();
+            let p_max = probs.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max);
+            println!("{name}: nucleus size {kept} of {VOCAB}, p_max {p_max:.6}, k lower bound {:.0}", 0.9 / p_max);
+            let run = |f: fn(&Array1<f32>, f32, f32, &mut rand::rngs::StdRng) -> u32| {
+                let mut rng = rand::rngs::StdRng::seed_from_u64(1234);
+                let mut acc = 0u64;
+                let t0 = Instant::now();
+                for _ in 0..REPS {
+                    acc += f(logits, 0.8, 0.9, &mut rng) as u64;
+                }
+                (t0.elapsed(), acc)
+            };
+            let _ = run(sample_old);
+            let _ = run(sample);
+            for trial in 0..5 {
+                let sides: [&str; 3] = match trial % 3 {
+                    0 => ["old", "new", "ctl"],
+                    1 => ["new", "ctl", "old"],
+                    _ => ["ctl", "old", "new"],
+                };
+                let mut res: [Option<(std::time::Duration, u64)>; 3] = [None, None, None];
+                for side in sides {
+                    let r = if side == "new" { run(sample) } else { run(sample_old) };
+                    res[match side {
+                        "old" => 0,
+                        "new" => 1,
+                        _ => 2,
+                    }] = Some(r);
+                }
+                let (old, new, ctl) = (res[0].unwrap(), res[1].unwrap(), res[2].unwrap());
+                assert_eq!(old.1, new.1, "token checksum mismatch");
+                assert_eq!(old.1, ctl.1, "control checksum mismatch");
+                let per = |d: std::time::Duration| d.as_secs_f64() * 1e6 / REPS as f64;
+                println!(
+                    "{name} trial {trial}: old {:.0} us/sample new {:.0} us/sample speedup {:.3}x control(old/old) {:.3}x",
+                    per(old.0),
+                    per(new.0),
+                    old.0.as_secs_f64() / new.0.as_secs_f64(),
+                    old.0.as_secs_f64() / ctl.0.as_secs_f64()
+                );
+            }
+        }
+    }
+
 }
