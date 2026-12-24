@@ -411,17 +411,7 @@ fn sample(logits: &Array1<f32>, temperature: f32, top_p: f32, rng: &mut impl Rng
             .unwrap()
             .0 as u32;
     }
-    let scaled: Vec<f32> = logits.iter().map(|v| v / temperature).collect();
-    let max = scaled.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-    let mut probs: Vec<(u32, f32)> = scaled
-        .iter()
-        .enumerate()
-        .map(|(i, v)| (i as u32, (v - max).exp()))
-        .collect();
-    let total: f32 = probs.iter().map(|(_, p)| p).sum();
-    for p in probs.iter_mut() {
-        p.1 /= total;
-    }
+    let mut probs = temperature_probs(logits, temperature);
     // nucleus: keep the smallest prefix whose cumulative probability
     // reaches top_p, without fully sorting the whole vocabulary
     let kept_len = nucleus_len(&mut probs, top_p);
@@ -435,6 +425,58 @@ fn sample(logits: &Array1<f32>, temperature: f32, top_p: f32, rng: &mut impl Rng
         }
     }
     kept_fallback(logits)
+}
+
+/// Temperature-scaled, normalised probabilities as `(token id, p)`
+/// pairs in token-id order.
+///
+/// The old construction collected a separate `scaled` Vec
+/// (`logit / temperature` for the whole vocabulary), folded it for
+/// the max, then collected `probs` from it with
+/// `exp(scaled - max)` — two vocabulary-sized allocations per
+/// sampled token. Here the scaled values are collected straight
+/// into the `probs` buffer, the max is folded over that buffer,
+/// and the exponentiation happens in place: one allocation, each
+/// logit divided exactly once, no second buffer written and
+/// re-read.
+///
+/// How the passes are fused matters more than how many there are.
+/// The maximally fused form — one scalar loop pushing scaled
+/// values while tracking the max, then exponentiating in place
+/// while accumulating the total — was measured first and is much
+/// slower (~0.55x on the peaked bench scenario): the scalar
+/// max/total dependency chains and per-element `push` stop the
+/// division and `exp` loops auto-vectorising, which costs far
+/// more than the extra allocation did. Recomputing
+/// `v / temperature` in a second iterator map instead of
+/// materialising `scaled` (max fold over logits, then collect
+/// `exp(v / temperature - max)`) was faster than the old code but
+/// slower than this form, which keeps every pass a separate
+/// vectorisable loop and divides only once.
+///
+/// Every arithmetic operation is the same one, on the same values,
+/// in the same order as before — `v / temperature`, the max fold
+/// from `f32::NEG_INFINITY` over the scaled values in token
+/// order, `exp(scaled - max)`, the left-to-right total, and
+/// `p / total` — so the returned probabilities are bitwise
+/// identical to the old construction, including NaN/inf logits,
+/// and sampling from them picks the identical token for a given
+/// RNG stream.
+fn temperature_probs(logits: &Array1<f32>, temperature: f32) -> Vec<(u32, f32)> {
+    let mut probs: Vec<(u32, f32)> = logits
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (i as u32, v / temperature))
+        .collect();
+    let max = probs.iter().map(|(_, s)| *s).fold(f32::NEG_INFINITY, f32::max);
+    for p in probs.iter_mut() {
+        p.1 = (p.1 - max).exp();
+    }
+    let total: f32 = probs.iter().map(|(_, p)| p).sum();
+    for p in probs.iter_mut() {
+        p.1 /= total;
+    }
+    probs
 }
 
 /// Reorder `probs` so its first `k` entries are the top-p nucleus in
@@ -1166,6 +1208,42 @@ mod tests {
         }
     }
 
+    /// Sampling as of main aa36c70 (partial-select nucleus, separate
+    /// `scaled` Vec), kept only as the equivalence reference and
+    /// bench baseline for the fused `temperature_probs`.
+    fn sample_prev(logits: &Array1<f32>, temperature: f32, top_p: f32, rng: &mut impl Rng) -> u32 {
+        if temperature <= 0.0 {
+            return logits
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                .unwrap()
+                .0 as u32;
+        }
+        let scaled: Vec<f32> = logits.iter().map(|v| v / temperature).collect();
+        let max = scaled.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let mut probs: Vec<(u32, f32)> = scaled
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (i as u32, (v - max).exp()))
+            .collect();
+        let total: f32 = probs.iter().map(|(_, p)| p).sum();
+        for p in probs.iter_mut() {
+            p.1 /= total;
+        }
+        let kept_len = nucleus_len(&mut probs, top_p);
+        let kept = &probs[..kept_len];
+        let kept_total: f32 = kept.iter().map(|(_, p)| p).sum();
+        let mut roll: f32 = rng.gen::<f32>() * kept_total;
+        for &(id, p) in kept {
+            roll -= p;
+            if roll <= 0.0 {
+                return id;
+            }
+        }
+        kept_fallback(logits)
+    }
+
     /// Old full-sort sampling, kept only as the equivalence reference
     /// and bench baseline for `nucleus_len`.
     fn sample_old(logits: &Array1<f32>, temperature: f32, top_p: f32, rng: &mut impl Rng) -> u32 {
@@ -1312,6 +1390,17 @@ mod tests {
         for (name, logits) in &cases {
             for temperature in [0.05f32, 0.8, 1.0, 2.0, 100.0] {
                 let probs = probs_of(logits, temperature);
+                // Fused construction must be bitwise identical to
+                // the separate-`scaled`-Vec one (`probs_of`).
+                let fused = temperature_probs(logits, temperature);
+                assert_eq!(fused.len(), probs.len(), "{name} temp={temperature}");
+                assert!(
+                    fused
+                        .iter()
+                        .zip(&probs)
+                        .all(|(a, b)| a.0 == b.0 && a.1.to_bits() == b.1.to_bits()),
+                    "{name} temp={temperature}: fused probs differ bitwise"
+                );
                 for top_p in [-1.0f32, 0.0, 0.5, 0.9, 0.99, 1.0, 1.5, f32::NAN] {
                     // Nucleus prefix must match bitwise: same ids in
                     // the same order, same probability bit patterns.
@@ -1335,11 +1424,18 @@ mod tests {
                     let draws = if logits.len() > 10_000 { 2 } else { 50 };
                     let mut rng_new = rand::rngs::StdRng::seed_from_u64(42);
                     let mut rng_old = rand::rngs::StdRng::seed_from_u64(42);
+                    let mut rng_prev = rand::rngs::StdRng::seed_from_u64(42);
                     for draw in 0..draws {
+                        let got = sample(logits, temperature, top_p, &mut rng_new);
                         assert_eq!(
-                            sample(logits, temperature, top_p, &mut rng_new),
+                            got,
                             sample_old(logits, temperature, top_p, &mut rng_old),
                             "{name} temp={temperature} top_p={top_p} draw={draw}"
+                        );
+                        assert_eq!(
+                            got,
+                            sample_prev(logits, temperature, top_p, &mut rng_prev),
+                            "{name} temp={temperature} top_p={top_p} draw={draw} (prev)"
                         );
                     }
                 }
@@ -1414,6 +1510,95 @@ mod tests {
                     old.0.as_secs_f64() / ctl.0.as_secs_f64()
                 );
             }
+        }
+    }
+
+    /// Whole-`sample()` A/B for the fused `temperature_probs`:
+    /// previous main implementation (`sample_prev`, separate
+    /// `scaled` Vec) vs current `sample`, plus `sample_prev` again
+    /// as identical-code control. Same scenarios/methodology as
+    /// `sample_bench` (vocab 49152, temp 0.8, top_p 0.9, synthetic
+    /// distributions, same logits every rep so cache-hot, identical
+    /// RNG seeds, token checksum asserted, side order rotated per
+    /// trial); more reps/trials because the expected delta is a
+    /// smaller fraction of the whole than the nucleus change was.
+    /// Run: cargo test --release sample_fused_bench -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn sample_fused_bench() {
+        use rand::SeedableRng;
+        const VOCAB: usize = 49152;
+        const REPS: usize = 200;
+        const TRIALS: usize = 7;
+        let scenarios: Vec<(&str, Array1<f32>)> = vec![
+            ("normal-x6", logits_case("normal", VOCAB, 7) * 6.0),
+            ("normal-x3", logits_case("normal", VOCAB, 7) * 3.0),
+            ("normal-x1", logits_case("normal", VOCAB, 7)),
+            ("normal-x0.25", logits_case("normal", VOCAB, 7) * 0.25),
+            ("uniform", logits_case("uniform", VOCAB, 7)),
+        ];
+        for (name, logits) in &scenarios {
+            let kept = nucleus_old(&probs_of(logits, 0.8), 0.9).len();
+            println!("{name}: nucleus size {kept} of {VOCAB}");
+            let run = |f: fn(&Array1<f32>, f32, f32, &mut rand::rngs::StdRng) -> u32| {
+                let mut rng = rand::rngs::StdRng::seed_from_u64(1234);
+                let mut acc = 0u64;
+                let t0 = Instant::now();
+                for _ in 0..REPS {
+                    acc += f(logits, 0.8, 0.9, &mut rng) as u64;
+                }
+                (t0.elapsed(), acc)
+            };
+            let _ = run(sample_prev);
+            let _ = run(sample);
+            let mut speedups = Vec::new();
+            let mut controls = Vec::new();
+            let mut prev_us = Vec::new();
+            let mut new_us = Vec::new();
+            for trial in 0..TRIALS {
+                let sides: [&str; 3] = match trial % 3 {
+                    0 => ["prev", "new", "ctl"],
+                    1 => ["new", "ctl", "prev"],
+                    _ => ["ctl", "prev", "new"],
+                };
+                let mut res: [Option<(std::time::Duration, u64)>; 3] = [None, None, None];
+                for side in sides {
+                    let r = if side == "new" { run(sample) } else { run(sample_prev) };
+                    res[match side {
+                        "prev" => 0,
+                        "new" => 1,
+                        _ => 2,
+                    }] = Some(r);
+                }
+                let (prev, new, ctl) = (res[0].unwrap(), res[1].unwrap(), res[2].unwrap());
+                assert_eq!(prev.1, new.1, "token checksum mismatch");
+                assert_eq!(prev.1, ctl.1, "control checksum mismatch");
+                let per = |d: std::time::Duration| d.as_secs_f64() * 1e6 / REPS as f64;
+                let speedup = prev.0.as_secs_f64() / new.0.as_secs_f64();
+                let control = prev.0.as_secs_f64() / ctl.0.as_secs_f64();
+                speedups.push(speedup);
+                controls.push(control);
+                prev_us.push(per(prev.0));
+                new_us.push(per(new.0));
+                println!(
+                    "{name} trial {trial}: prev {:.0} us/sample new {:.0} us/sample speedup {:.3}x control(prev/prev) {:.3}x",
+                    per(prev.0),
+                    per(new.0),
+                    speedup,
+                    control
+                );
+            }
+            let median = |v: &mut Vec<f64>| {
+                v.sort_by(|a, b| a.total_cmp(b));
+                v[v.len() / 2]
+            };
+            println!(
+                "{name} MEDIAN: prev {:.0} us/sample new {:.0} us/sample speedup {:.3}x control {:.3}x",
+                median(&mut prev_us),
+                median(&mut new_us),
+                median(&mut speedups),
+                median(&mut controls)
+            );
         }
     }
 
