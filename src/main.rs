@@ -402,7 +402,22 @@ fn forward(model: &Model, tokens: &[u32], cache: &mut Cache) -> Array1<f32> {
 // Sampling: argmax, or temperature + top-p (nucleus)
 // ---------------------------------------------------------------------------
 
-fn sample(logits: &Array1<f32>, temperature: f32, top_p: f32, rng: &mut impl Rng) -> u32 {
+/// Sample one token. `scratch` is caller-owned workspace for the
+/// vocabulary-sized probability buffer: hoist one
+/// `Vec<(u32, f32)>` out of the decode loop and pass it every token
+/// and sampling allocates nothing per token once the buffer has
+/// reached vocabulary size (49152 entries = 393216 bytes for
+/// SmolLM2-135M, previously allocated and freed every token). Its
+/// contents on entry are ignored and on exit are unspecified
+/// (reordered by nucleus selection); greedy sampling
+/// (`temperature <= 0.0`) does not touch it at all.
+fn sample(
+    logits: &Array1<f32>,
+    temperature: f32,
+    top_p: f32,
+    rng: &mut impl Rng,
+    scratch: &mut Vec<(u32, f32)>,
+) -> u32 {
     if temperature <= 0.0 {
         return logits
             .iter()
@@ -411,11 +426,11 @@ fn sample(logits: &Array1<f32>, temperature: f32, top_p: f32, rng: &mut impl Rng
             .unwrap()
             .0 as u32;
     }
-    let mut probs = temperature_probs(logits, temperature);
+    temperature_probs_into(logits, temperature, scratch);
     // nucleus: keep the smallest prefix whose cumulative probability
     // reaches top_p, without fully sorting the whole vocabulary
-    let kept_len = nucleus_len(&mut probs, top_p);
-    let kept = &probs[..kept_len];
+    let kept_len = nucleus_len(scratch, top_p);
+    let kept = &scratch[..kept_len];
     let kept_total: f32 = kept.iter().map(|(_, p)| p).sum();
     let mut roll: f32 = rng.gen::<f32>() * kept_total;
     for &(id, p) in kept {
@@ -428,7 +443,9 @@ fn sample(logits: &Array1<f32>, temperature: f32, top_p: f32, rng: &mut impl Rng
 }
 
 /// Temperature-scaled, normalised probabilities as `(token id, p)`
-/// pairs in token-id order.
+/// pairs in token-id order, written into caller-owned `probs`
+/// scratch (cleared first; capacity is retained, so a buffer that
+/// has held one vocabulary never reallocates for the same size).
 ///
 /// The old construction collected a separate `scaled` Vec
 /// (`logit / temperature` for the whole vocabulary), folded it for
@@ -436,9 +453,11 @@ fn sample(logits: &Array1<f32>, temperature: f32, top_p: f32, rng: &mut impl Rng
 /// `exp(scaled - max)` — two vocabulary-sized allocations per
 /// sampled token. Here the scaled values are collected straight
 /// into the `probs` buffer, the max is folded over that buffer,
-/// and the exponentiation happens in place: one allocation, each
-/// logit divided exactly once, no second buffer written and
-/// re-read.
+/// and the exponentiation happens in place: no second buffer
+/// written and re-read, each logit divided exactly once. The
+/// buffer itself is now caller-owned scratch reused across
+/// tokens (see `sample`), so in steady state this allocates
+/// nothing.
 ///
 /// How the passes are fused matters more than how many there are.
 /// The maximally fused form — one scalar loop pushing scaled
@@ -462,12 +481,14 @@ fn sample(logits: &Array1<f32>, temperature: f32, top_p: f32, rng: &mut impl Rng
 /// identical to the old construction, including NaN/inf logits,
 /// and sampling from them picks the identical token for a given
 /// RNG stream.
-fn temperature_probs(logits: &Array1<f32>, temperature: f32) -> Vec<(u32, f32)> {
-    let mut probs: Vec<(u32, f32)> = logits
-        .iter()
-        .enumerate()
-        .map(|(i, v)| (i as u32, v / temperature))
-        .collect();
+fn temperature_probs_into(logits: &Array1<f32>, temperature: f32, probs: &mut Vec<(u32, f32)>) {
+    probs.clear();
+    probs.extend(
+        logits
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (i as u32, v / temperature)),
+    );
     let max = probs.iter().map(|(_, s)| *s).fold(f32::NEG_INFINITY, f32::max);
     for p in probs.iter_mut() {
         p.1 = (p.1 - max).exp();
@@ -476,7 +497,6 @@ fn temperature_probs(logits: &Array1<f32>, temperature: f32) -> Vec<(u32, f32)> 
     for p in probs.iter_mut() {
         p.1 /= total;
     }
-    probs
 }
 
 /// Reorder `probs` so its first `k` entries are the top-p nucleus in
@@ -640,11 +660,14 @@ fn main() {
 
     let mut cache = Cache::new(&model, prompt_ids.len() + args.max_tokens);
     let mut rng = rand::thread_rng();
+    // One probability scratch for the whole generation: sampling
+    // reuses it every token instead of allocating ~393 KB/token.
+    let mut sample_scratch: Vec<(u32, f32)> = Vec::new();
     let mut generated: Vec<u32> = Vec::new();
 
     // prefill: one forward pass over the whole prompt
     let t0 = Instant::now();
-    let mut next = sample(&forward(&model, &prompt_ids, &mut cache), args.temperature, args.top_p, &mut rng);
+    let mut next = sample(&forward(&model, &prompt_ids, &mut cache), args.temperature, args.top_p, &mut rng, &mut sample_scratch);
     let prefill_ms = t0.elapsed().as_millis();
     eprintln!("prefill: {} tokens in {prefill_ms} ms", prompt_ids.len());
 
@@ -664,6 +687,7 @@ fn main() {
             args.temperature,
             args.top_p,
             &mut rng,
+            &mut sample_scratch,
         );
     }
     println!();
@@ -678,6 +702,40 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Counts heap allocations so benches can report allocs/token
+    /// instead of inferring them. Test-only; run benches with
+    /// `--test-threads=1` so parallel tests cannot pollute counts.
+    mod alloc_count {
+        use std::alloc::{GlobalAlloc, Layout, System};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        pub static ALLOCS: AtomicUsize = AtomicUsize::new(0);
+
+        pub struct Counting;
+        unsafe impl GlobalAlloc for Counting {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                ALLOCS.fetch_add(1, Ordering::Relaxed);
+                System.alloc(layout)
+            }
+            unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+                System.dealloc(ptr, layout)
+            }
+            unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+                ALLOCS.fetch_add(1, Ordering::Relaxed);
+                System.realloc(ptr, layout, new_size)
+            }
+        }
+        pub fn reset() {
+            ALLOCS.store(0, Ordering::Relaxed);
+        }
+        pub fn get() -> usize {
+            ALLOCS.load(Ordering::Relaxed)
+        }
+    }
+
+    #[global_allocator]
+    static GLOBAL: alloc_count::Counting = alloc_count::Counting;
 
     fn filled(seq: usize, heads: usize, head_dim: usize) -> Array3<f32> {
         Array3::from_shape_fn((seq, heads, head_dim), |(s, h, i)| {
@@ -712,7 +770,7 @@ mod tests {
     #[test]
     fn greedy_sample_is_argmax() {
         let logits = Array1::from_vec(vec![0.1, 2.0, -1.0, 1.9]);
-        assert_eq!(sample(&logits, 0.0, 1.0, &mut rand::thread_rng()), 1);
+        assert_eq!(sample(&logits, 0.0, 1.0, &mut rand::thread_rng(), &mut Vec::new()), 1);
     }
 
     #[test]
@@ -1244,6 +1302,41 @@ mod tests {
         kept_fallback(logits)
     }
 
+    /// Sampling as of main 110a83a (fused `temperature_probs`
+    /// allocating a fresh probs Vec every token), kept only as the
+    /// equivalence reference and bench baseline for scratch reuse.
+    /// A fresh `Vec::new()` filled by the same
+    /// `temperature_probs_into` is the same one-allocation
+    /// construction; only buffer ownership differs.
+    fn sample_allocating(
+        logits: &Array1<f32>,
+        temperature: f32,
+        top_p: f32,
+        rng: &mut impl Rng,
+    ) -> u32 {
+        if temperature <= 0.0 {
+            return logits
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                .unwrap()
+                .0 as u32;
+        }
+        let mut probs: Vec<(u32, f32)> = Vec::new();
+        temperature_probs_into(logits, temperature, &mut probs);
+        let kept_len = nucleus_len(&mut probs, top_p);
+        let kept = &probs[..kept_len];
+        let kept_total: f32 = kept.iter().map(|(_, p)| p).sum();
+        let mut roll: f32 = rng.gen::<f32>() * kept_total;
+        for &(id, p) in kept {
+            roll -= p;
+            if roll <= 0.0 {
+                return id;
+            }
+        }
+        kept_fallback(logits)
+    }
+
     /// Old full-sort sampling, kept only as the equivalence reference
     /// and bench baseline for `nucleus_len`.
     fn sample_old(logits: &Array1<f32>, temperature: f32, top_p: f32, rng: &mut impl Rng) -> u32 {
@@ -1392,7 +1485,8 @@ mod tests {
                 let probs = probs_of(logits, temperature);
                 // Fused construction must be bitwise identical to
                 // the separate-`scaled`-Vec one (`probs_of`).
-                let fused = temperature_probs(logits, temperature);
+                let mut fused: Vec<(u32, f32)> = Vec::new();
+                temperature_probs_into(logits, temperature, &mut fused);
                 assert_eq!(fused.len(), probs.len(), "{name} temp={temperature}");
                 assert!(
                     fused
@@ -1425,8 +1519,12 @@ mod tests {
                     let mut rng_new = rand::rngs::StdRng::seed_from_u64(42);
                     let mut rng_old = rand::rngs::StdRng::seed_from_u64(42);
                     let mut rng_prev = rand::rngs::StdRng::seed_from_u64(42);
+                    // One scratch reused for every draw, pre-filled
+                    // with stale entries: reuse must not leak state
+                    // between tokens.
+                    let mut scratch: Vec<(u32, f32)> = vec![(u32::MAX, f32::NAN); 3];
                     for draw in 0..draws {
-                        let got = sample(logits, temperature, top_p, &mut rng_new);
+                        let got = sample(logits, temperature, top_p, &mut rng_new, &mut scratch);
                         assert_eq!(
                             got,
                             sample_old(logits, temperature, top_p, &mut rng_old),
@@ -1482,7 +1580,7 @@ mod tests {
                 (t0.elapsed(), acc)
             };
             let _ = run(sample_old);
-            let _ = run(sample);
+            let _ = run(sample_allocating);
             for trial in 0..5 {
                 let sides: [&str; 3] = match trial % 3 {
                     0 => ["old", "new", "ctl"],
@@ -1491,7 +1589,7 @@ mod tests {
                 };
                 let mut res: [Option<(std::time::Duration, u64)>; 3] = [None, None, None];
                 for side in sides {
-                    let r = if side == "new" { run(sample) } else { run(sample_old) };
+                    let r = if side == "new" { run(sample_allocating) } else { run(sample_old) };
                     res[match side {
                         "old" => 0,
                         "new" => 1,
@@ -1550,7 +1648,7 @@ mod tests {
                 (t0.elapsed(), acc)
             };
             let _ = run(sample_prev);
-            let _ = run(sample);
+            let _ = run(sample_allocating);
             let mut speedups = Vec::new();
             let mut controls = Vec::new();
             let mut prev_us = Vec::new();
@@ -1563,7 +1661,7 @@ mod tests {
                 };
                 let mut res: [Option<(std::time::Duration, u64)>; 3] = [None, None, None];
                 for side in sides {
-                    let r = if side == "new" { run(sample) } else { run(sample_prev) };
+                    let r = if side == "new" { run(sample_allocating) } else { run(sample_prev) };
                     res[match side {
                         "prev" => 0,
                         "new" => 1,
@@ -1602,4 +1700,161 @@ mod tests {
         }
     }
 
+    #[test]
+    fn sample_scratch_reuse_allocates_nothing_and_matches() {
+        use rand::SeedableRng;
+        let logits = logits_case("normal", 49152, 7);
+        let mut scratch: Vec<(u32, f32)> = Vec::new();
+        let mut rng = rand::rngs::StdRng::seed_from_u64(9);
+        // First call grows the buffer to vocabulary size.
+        let _ = sample(&logits, 0.8, 0.9, &mut rng, &mut scratch);
+        assert_eq!(scratch.len(), 49152);
+        let (ptr, cap) = (scratch.as_ptr(), scratch.capacity());
+        assert!(cap >= 49152);
+        // Steady state: same buffer, zero allocations, same tokens
+        // as the allocating construction on identical RNG streams.
+        let mut rng_new = rand::rngs::StdRng::seed_from_u64(123);
+        let mut rng_alloc = rand::rngs::StdRng::seed_from_u64(123);
+        let mut got = Vec::with_capacity(20);
+        alloc_count::reset();
+        for _ in 0..20 {
+            got.push(sample(&logits, 0.8, 0.9, &mut rng_new, &mut scratch));
+        }
+        assert_eq!(alloc_count::get(), 0, "steady-state sampling allocated");
+        assert_eq!(scratch.as_ptr(), ptr);
+        assert_eq!(scratch.capacity(), cap);
+        for want in got {
+            assert_eq!(want, sample_allocating(&logits, 0.8, 0.9, &mut rng_alloc));
+        }
+        // A smaller vocabulary reuses the same buffer without
+        // shrinking it, and a later full-size call still matches.
+        let small = logits_case("normal", 100, 3);
+        let mut r1 = rand::rngs::StdRng::seed_from_u64(5);
+        let mut r2 = rand::rngs::StdRng::seed_from_u64(5);
+        assert_eq!(
+            sample(&small, 0.8, 0.9, &mut r1, &mut scratch),
+            sample_allocating(&small, 0.8, 0.9, &mut r2)
+        );
+        assert_eq!(scratch.len(), 100);
+        assert_eq!(scratch.capacity(), cap);
+        // Greedy sampling leaves the scratch untouched.
+        let before = scratch.clone();
+        let _ = sample(&logits, 0.0, 0.9, &mut rng, &mut scratch);
+        assert_eq!(scratch.len(), before.len());
+        assert!(scratch
+            .iter()
+            .zip(&before)
+            .all(|(a, b)| a.0 == b.0 && a.1.to_bits() == b.1.to_bits()));
+    }
+
+    /// Whole-`sample()` A/B for scratch reuse: allocating
+    /// construction as of main 110a83a (`sample_allocating`, fresh
+    /// 49152-entry probs Vec per token) vs reused scratch, plus
+    /// allocating again as identical-code control. Same scenarios
+    /// and methodology as `sample_fused_bench` (vocab 49152, temp
+    /// 0.8, top_p 0.9, synthetic cache-hot logits, identical RNG
+    /// seeds, token checksum asserted, side order rotated), and
+    /// heap allocations per sample counted via the test allocator.
+    /// Run: cargo test --release sample_scratch_bench -- --ignored
+    /// --nocapture --test-threads=1
+    #[test]
+    #[ignore]
+    fn sample_scratch_bench() {
+        use rand::SeedableRng;
+        const VOCAB: usize = 49152;
+        const REPS: usize = 200;
+        const TRIALS: usize = 7;
+        let scenarios: Vec<(&str, Array1<f32>)> = vec![
+            ("normal-x6", logits_case("normal", VOCAB, 7) * 6.0),
+            ("normal-x3", logits_case("normal", VOCAB, 7) * 3.0),
+            ("normal-x1", logits_case("normal", VOCAB, 7)),
+            ("normal-x0.25", logits_case("normal", VOCAB, 7) * 0.25),
+            ("uniform", logits_case("uniform", VOCAB, 7)),
+        ];
+        for (name, logits) in &scenarios {
+            let kept = nucleus_old(&probs_of(logits, 0.8), 0.9).len();
+            println!("{name}: nucleus size {kept} of {VOCAB}");
+            // One scratch for the whole scenario, warmed to vocab
+            // size before timing, as in the decode loop.
+            let mut scratch: Vec<(u32, f32)> = Vec::new();
+            let run_alloc = |logits: &Array1<f32>| {
+                let mut rng = rand::rngs::StdRng::seed_from_u64(1234);
+                let mut acc = 0u64;
+                alloc_count::reset();
+                let t0 = Instant::now();
+                for _ in 0..REPS {
+                    acc += sample_allocating(logits, 0.8, 0.9, &mut rng) as u64;
+                }
+                (t0.elapsed(), acc, alloc_count::get())
+            };
+            let mut run_reuse = |logits: &Array1<f32>, scratch: &mut Vec<(u32, f32)>| {
+                let mut rng = rand::rngs::StdRng::seed_from_u64(1234);
+                let mut acc = 0u64;
+                alloc_count::reset();
+                let t0 = Instant::now();
+                for _ in 0..REPS {
+                    acc += sample(logits, 0.8, 0.9, &mut rng, scratch) as u64;
+                }
+                (t0.elapsed(), acc, alloc_count::get())
+            };
+            let _ = run_alloc(logits);
+            let _ = run_reuse(logits, &mut scratch);
+            let mut speedups = Vec::new();
+            let mut controls = Vec::new();
+            let mut alloc_us = Vec::new();
+            let mut reuse_us = Vec::new();
+            for trial in 0..TRIALS {
+                let sides: [&str; 3] = match trial % 3 {
+                    0 => ["alloc", "reuse", "ctl"],
+                    1 => ["reuse", "ctl", "alloc"],
+                    _ => ["ctl", "alloc", "reuse"],
+                };
+                let mut res: [Option<(std::time::Duration, u64, usize)>; 3] = [None, None, None];
+                for side in sides {
+                    let r = if side == "reuse" {
+                        run_reuse(logits, &mut scratch)
+                    } else {
+                        run_alloc(logits)
+                    };
+                    res[match side {
+                        "alloc" => 0,
+                        "reuse" => 1,
+                        _ => 2,
+                    }] = Some(r);
+                }
+                let (alloc, reuse, ctl) = (res[0].unwrap(), res[1].unwrap(), res[2].unwrap());
+                assert_eq!(alloc.1, reuse.1, "token checksum mismatch");
+                assert_eq!(alloc.1, ctl.1, "control checksum mismatch");
+                let per = |d: std::time::Duration| d.as_secs_f64() * 1e6 / REPS as f64;
+                let speedup = alloc.0.as_secs_f64() / reuse.0.as_secs_f64();
+                let control = alloc.0.as_secs_f64() / ctl.0.as_secs_f64();
+                speedups.push(speedup);
+                controls.push(control);
+                alloc_us.push(per(alloc.0));
+                reuse_us.push(per(reuse.0));
+                println!(
+                    "{name} trial {trial}: alloc {:.0} us/sample ({:.2} allocs/sample) reuse {:.0} us/sample ({:.2} allocs/sample) speedup {:.3}x control(alloc/alloc) {:.3}x",
+                    per(alloc.0),
+                    alloc.2 as f64 / REPS as f64,
+                    per(reuse.0),
+                    reuse.2 as f64 / REPS as f64,
+                    speedup,
+                    control
+                );
+            }
+            let median = |v: &mut Vec<f64>| {
+                v.sort_by(|a, b| a.total_cmp(b));
+                v[v.len() / 2]
+            };
+            println!(
+                "{name} MEDIAN: alloc {:.0} us/sample reuse {:.0} us/sample speedup {:.3}x control {:.3}x scratch capacity {} entries ({} bytes)",
+                median(&mut alloc_us),
+                median(&mut reuse_us),
+                median(&mut speedups),
+                median(&mut controls),
+                scratch.capacity(),
+                scratch.capacity() * std::mem::size_of::<(u32, f32)>()
+            );
+        }
+    }
 }
