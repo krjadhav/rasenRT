@@ -8,9 +8,38 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use ndarray::{Array1, Array2, Array3, ArrayView1, ArrayView2, ArrayViewMut2, s};
+use ndarray::{Array1, Array2, Array3, ArrayView1, ArrayView2, ArrayViewMut1, ArrayViewMut2, s};
 use rand::Rng;
 use safetensors::tensor::{SafeTensors, TensorView};
+
+/// Test-only allocation counter, so "zero allocs per token" claims are
+/// counted, not inferred. Tests that read it must run single-threaded
+/// (`--test-threads=1`) and snapshot tightly around the measured loop.
+#[cfg(test)]
+mod alloc_count {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    pub static ALLOCS: AtomicUsize = AtomicUsize::new(0);
+
+    pub struct Counting;
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            ALLOCS.fetch_add(1, Ordering::Relaxed);
+            System.alloc(layout)
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            System.dealloc(ptr, layout)
+        }
+    }
+    pub fn snapshot() -> usize {
+        ALLOCS.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+#[global_allocator]
+static GLOBAL: alloc_count::Counting = alloc_count::Counting;
 
 // ---------------------------------------------------------------------------
 // Config + weights
@@ -168,29 +197,35 @@ impl Cache {
 // Forward pass: embed → N × (RMSNorm → attention → RMSNorm → MLP) → norm → logits
 // ---------------------------------------------------------------------------
 
-fn rms_norm(x: ArrayView1<f32>, w: ArrayView1<f32>, eps: f32) -> Array1<f32> {
+/// RMSNorm written into a caller-owned row: `out[i] = x[i] * (w[i] * scale)`.
+///
+/// `forward` already owns the destination (`h` rows, reused across
+/// layers; the final norm reuses an `h` row too), so returning a fresh
+/// `Array1` only bought an allocation plus a copy into `h` — 2 *
+/// num_layers + 1 allocations of hidden_size f32 per decode token
+/// (61 x 2,304 B at SmolLM2-135M shape: hidden 576, 30 layers), on the
+/// path to zero allocation per token for small single-core devices.
+/// The mean-square sum order and the multiply order `x * (w * scale)`
+/// are unchanged, so results are bitwise identical to the allocating
+/// version (asserted in tests, including strided views). `out` must
+/// not alias `x` or `w` (in `forward` it never does: `h` vs `x`).
+fn rms_norm_into(mut out: ArrayViewMut1<f32>, x: ArrayView1<f32>, w: ArrayView1<f32>, eps: f32) {
+    assert_eq!(out.len(), x.len());
+    assert_eq!(w.len(), x.len());
     let ms = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
     let scale = 1.0 / (ms + eps).sqrt();
-    // One allocation, scaled in place. The old form
-    // `x.to_owned() * w.mapv(|v| v * scale)` allocated a second buffer
-    // for the scaled weights and made an extra pass over it; this is
-    // called 2 * num_layers + 1 times per decode token. The multiply
-    // order `x * (w * scale)` is preserved, so results are bitwise
-    // identical (asserted in tests).
-    let mut out = x.to_owned();
-    match (out.as_slice_mut(), w.as_slice()) {
-        (Some(out), Some(w)) => {
-            for (o, wi) in out.iter_mut().zip(w) {
-                *o *= *wi * scale;
+    match (out.as_slice_mut(), x.as_slice(), w.as_slice()) {
+        (Some(out), Some(x), Some(w)) => {
+            for ((o, xi), wi) in out.iter_mut().zip(x).zip(w) {
+                *o = *xi * (*wi * scale);
             }
         }
         _ => {
-            for (o, wi) in out.iter_mut().zip(w.iter()) {
-                *o *= *wi * scale;
+            for ((o, xi), wi) in out.iter_mut().zip(x.iter()).zip(w.iter()) {
+                *o = *xi * (*wi * scale);
             }
         }
     }
-    out
 }
 
 /// SwiGLU activation in place: `gate = silu(gate) * up`, elementwise.
@@ -321,7 +356,7 @@ fn forward(model: &Model, tokens: &[u32], cache: &mut Cache) -> Array1<f32> {
     }
 
     // Scratch reused across layers: `h` is fully overwritten by the
-    // rms_norm assigns below, `attn` is re-zeroed per layer because
+    // rms_norm_into calls below, `attn` is re-zeroed per layer because
     // attend_head accumulates into it, and `scores` grows once to the
     // longest KV length seen. Hoisting these out of the layer loop
     // removes two more allocations per layer per token.
@@ -332,8 +367,12 @@ fn forward(model: &Model, tokens: &[u32], cache: &mut Cache) -> Array1<f32> {
     for (li, layer) in model.layers.iter().enumerate() {
         // --- attention block ---
         for i in 0..t {
-            h.row_mut(i)
-                .assign(&rms_norm(x.row(i), layer.input_layernorm.view(), c.rms_norm_eps));
+            rms_norm_into(
+                h.row_mut(i),
+                x.row(i),
+                layer.input_layernorm.view(),
+                c.rms_norm_eps,
+            );
         }
         let mut q = h.dot(&layer.q_proj.t()).into_shape_with_order((t, n_heads, head_dim)).unwrap();
         let mut k = h.dot(&layer.k_proj.t()).into_shape_with_order((t, n_kv, head_dim)).unwrap();
@@ -379,11 +418,12 @@ fn forward(model: &Model, tokens: &[u32], cache: &mut Cache) -> Array1<f32> {
 
         // --- MLP block (SwiGLU) ---
         for i in 0..t {
-            h.row_mut(i).assign(&rms_norm(
+            rms_norm_into(
+                h.row_mut(i),
                 x.row(i),
                 layer.post_attention_layernorm.view(),
                 c.rms_norm_eps,
-            ));
+            );
         }
         let mut gate = h.dot(&layer.gate_proj.t());
         let up = h.dot(&layer.up_proj.t());
@@ -393,9 +433,10 @@ fn forward(model: &Model, tokens: &[u32], cache: &mut Cache) -> Array1<f32> {
     }
     cache.len = pos + t;
 
-    // final norm + lm_head (tied to embeddings)
-    let last = rms_norm(x.row(t - 1), model.norm.view(), c.rms_norm_eps);
-    last.dot(&model.embed.t())
+    // final norm + lm_head (tied to embeddings); `h` is dead after the
+    // layer loop, so its last row is the norm output scratch.
+    rms_norm_into(h.row_mut(t - 1), x.row(t - 1), model.norm.view(), c.rms_norm_eps);
+    h.row(t - 1).dot(&model.embed.t())
 }
 
 // ---------------------------------------------------------------------------
@@ -746,94 +787,216 @@ mod tests {
         }
     }
 
+    fn bits(a: ArrayView1<f32>) -> Vec<u32> {
+        a.iter().map(|v| v.to_bits()).collect()
+    }
+
     #[test]
-    fn rms_norm_matches_old_bitwise() {
+    fn rms_norm_into_matches_old_bitwise() {
         // Decode hidden size (576), plus odd/small lengths, zero and
-        // large-magnitude inputs, and a non-contiguous row view like
-        // forward() passes.
+        // large-magnitude inputs, NaN/inf, and strided views like (and
+        // unlike) the rows forward() passes. Compare bit patterns so
+        // -0.0/NaN must match too. Destination starts stale-filled.
         for len in [1, 7, 64, 576] {
             let x = Array1::from_shape_fn(len, |i| ((i * 37 % 101) as f32 - 50.0) / 7.0);
             let w = Array1::from_shape_fn(len, |i| 0.5 + (i % 13) as f32 / 11.0);
+            let mut out = Array1::from_elem(len, 123.0);
+            rms_norm_into(out.view_mut(), x.view(), w.view(), 1e-5);
             assert_eq!(
-                rms_norm(x.view(), w.view(), 1e-5),
-                rms_norm_old(x.view(), w.view(), 1e-5),
+                bits(out.view()),
+                bits(rms_norm_old(x.view(), w.view(), 1e-5).view()),
                 "len={len}"
             );
+            assert_eq!(
+                bits(out.view()),
+                bits(rms_norm_allocating(x.view(), w.view(), 1e-5).view()),
+                "len={len} vs allocating"
+            );
         }
-        let zeros = Array1::<f32>::zeros(576);
         let w = Array1::from_shape_fn(576, |i| 0.5 + (i % 13) as f32 / 11.0);
-        assert_eq!(
-            rms_norm(zeros.view(), w.view(), 1e-5),
-            rms_norm_old(zeros.view(), w.view(), 1e-5)
-        );
-        let big = Array1::from_shape_fn(576, |i| if i % 2 == 0 { 1e18 } else { -1e-18 });
-        assert_eq!(
-            rms_norm(big.view(), w.view(), 1e-5),
-            rms_norm_old(big.view(), w.view(), 1e-5)
-        );
+        for x in [
+            Array1::<f32>::zeros(576),
+            Array1::from_shape_fn(576, |i| if i % 2 == 0 { 1e18 } else { -1e-18 }),
+            Array1::from_shape_fn(576, |i| match i % 4 {
+                0 => f32::NAN,
+                1 => f32::INFINITY,
+                2 => -0.0,
+                _ => 1.5,
+            }),
+        ] {
+            let mut out = Array1::from_elem(576, -999.0);
+            rms_norm_into(out.view_mut(), x.view(), w.view(), 1e-5);
+            assert_eq!(
+                bits(out.view()),
+                bits(rms_norm_allocating(x.view(), w.view(), 1e-5).view())
+            );
+        }
+        // Row views into a 2-D scratch, as in forward(): x row, h row.
         let x2 = Array2::from_shape_fn((3, 576), |(r, i)| ((r * 576 + i) as f32).sin());
+        let mut h = Array2::from_elem((3, 576), 42.0);
+        rms_norm_into(h.row_mut(1), x2.row(1), w.view(), 1e-5);
         assert_eq!(
-            rms_norm(x2.row(1), w.view(), 1e-5),
-            rms_norm_old(x2.row(1), w.view(), 1e-5)
+            bits(h.row(1)),
+            bits(rms_norm_allocating(x2.row(1), w.view(), 1e-5).view())
+        );
+        // Fully strided views (column slices) take the fallback path.
+        let xc = Array2::from_shape_fn((576, 2), |(r, c)| (r as f32 - 288.0) / 31.0 + c as f32);
+        let wc = Array2::from_shape_fn((576, 2), |(r, _)| 0.5 + (r % 13) as f32 / 11.0);
+        let mut oc = Array2::from_elem((576, 2), 7.0);
+        rms_norm_into(
+            oc.slice_mut(s![.., 1]),
+            xc.slice(s![.., 0]),
+            wc.slice(s![.., 0]),
+            1e-5,
+        );
+        assert_eq!(
+            bits(oc.slice(s![.., 1])),
+            bits(rms_norm_allocating(xc.slice(s![.., 0]), wc.slice(s![.., 0]), 1e-5).view())
         );
     }
 
-    /// Old two-allocation implementation, kept only to measure against:
-    /// `x.to_owned()` plus `w.mapv(...)`, then an elementwise multiply.
+    #[test]
+    fn rms_norm_into_allocates_nothing() {
+        // One decode token at SmolLM2-135M shape: 61 calls into rows
+        // of a preallocated scratch, counted with the test allocator.
+        // Run single-threaded (cargo test -- --test-threads=1).
+        let x = Array2::from_shape_fn((1, 576), |(_, i)| ((i * 37 % 101) as f32 - 50.0) / 7.0);
+        let w = Array1::from_shape_fn(576, |i| 0.5 + (i % 13) as f32 / 11.0);
+        let mut h = Array2::<f32>::zeros((1, 576));
+        // Warm up, then count a full token's worth of calls.
+        rms_norm_into(h.row_mut(0), x.row(0), w.view(), 1e-5);
+        let before = crate::alloc_count::snapshot();
+        for _ in 0..61 {
+            rms_norm_into(h.row_mut(0), x.row(0), w.view(), 1e-5);
+        }
+        assert_eq!(crate::alloc_count::snapshot() - before, 0);
+        // The allocating version it replaces: exactly one per call.
+        let before = crate::alloc_count::snapshot();
+        let mut acc = 0.0f32;
+        for _ in 0..61 {
+            acc += rms_norm_allocating(x.row(0), w.view(), 1e-5)[0];
+        }
+        assert_eq!(crate::alloc_count::snapshot() - before, 61);
+        assert!(acc.is_finite());
+    }
+
+    /// The allocating implementation this replaced (main before this
+    /// change), kept only to measure against: one fresh `Array1` per
+    /// call, scaled in place, then copied into `h` by the caller.
+    fn rms_norm_allocating(x: ArrayView1<f32>, w: ArrayView1<f32>, eps: f32) -> Array1<f32> {
+        let ms = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
+        let scale = 1.0 / (ms + eps).sqrt();
+        let mut out = x.to_owned();
+        match (out.as_slice_mut(), w.as_slice()) {
+            (Some(out), Some(w)) => {
+                for (o, wi) in out.iter_mut().zip(w) {
+                    *o *= *wi * scale;
+                }
+            }
+            _ => {
+                for (o, wi) in out.iter_mut().zip(w.iter()) {
+                    *o *= *wi * scale;
+                }
+            }
+        }
+        out
+    }
+
+    /// Older two-allocation implementation, kept only to measure
+    /// against: `x.to_owned()` plus `w.mapv(...)`, then a multiply.
     fn rms_norm_old(x: ArrayView1<f32>, w: ArrayView1<f32>, eps: f32) -> Array1<f32> {
         let ms = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
         let scale = 1.0 / (ms + eps).sqrt();
         x.to_owned() * w.mapv(|v| v * scale)
     }
 
-    /// SmolLM2-135M decode shape: hidden 576, rms_norm called
-    /// 2 * 30 layers + 1 final = 61 times per token. Old/new order
-    /// alternates per trial to cancel ordering bias under noisy load.
-    /// Run: cargo test --release rms_norm_bench -- --ignored --nocapture
+    /// SmolLM2-135M decode shape: hidden 576, rms_norm 2 * 30 layers
+    /// + 1 final = 61 times per token. A/B: allocating (previous
+    /// main, incl. the copy into `h` the caller then made) vs
+    /// `rms_norm_into` a reused row, plus an alloc-vs-alloc control.
+    /// Side order rotates per trial; medians reported. Synthetic,
+    /// cache-hot inputs; no weights, no end-to-end claim.
+    /// Run: cargo test --release rms_norm_bench -- --ignored --nocapture --test-threads=1
     #[test]
     #[ignore]
     fn rms_norm_bench() {
         const CALLS_PER_TOKEN: usize = 61;
-        const ITERS: usize = 10_000;
-        let x = Array1::from_shape_fn(576, |i| ((i * 37 % 101) as f32 - 50.0) / 7.0);
+        const ITERS: usize = 5_000;
+        const TRIALS: usize = 9;
+        let x = Array2::from_shape_fn((1, 576), |(_, i)| ((i * 37 % 101) as f32 - 50.0) / 7.0);
         let w = Array1::from_shape_fn(576, |i| 0.5 + (i % 13) as f32 / 11.0);
-        let run = |f: fn(ArrayView1<f32>, ArrayView1<f32>, f32) -> Array1<f32>| {
+        let mut h = Array2::<f32>::zeros((1, 576));
+
+        let run_alloc = |h: &mut Array2<f32>| {
             let mut acc = 0.0f32;
             let t0 = Instant::now();
             for _ in 0..ITERS {
                 for _ in 0..CALLS_PER_TOKEN {
-                    let y = f(x.view(), w.view(), 1e-5);
-                    acc += y[0] + y[575];
+                    h.row_mut(0)
+                        .assign(&rms_norm_allocating(x.row(0), w.view(), 1e-5));
+                    acc += h[[0, 0]] + h[[0, 575]];
                 }
             }
-            (t0.elapsed(), acc)
+            (t0.elapsed().as_nanos() as f64 / ITERS as f64, acc)
         };
-        // Warm up allocator/code paths for both.
-        let _ = run(rms_norm_old);
-        let _ = run(rms_norm);
-        for trial in 0..7 {
-            let (old, new) = if trial % 2 == 0 {
-                let o = run(rms_norm_old);
-                let n = run(rms_norm);
-                (o, n)
-            } else {
-                let n = run(rms_norm);
-                let o = run(rms_norm_old);
-                (o, n)
+        let run_into = |h: &mut Array2<f32>| {
+            let mut acc = 0.0f32;
+            let t0 = Instant::now();
+            for _ in 0..ITERS {
+                for _ in 0..CALLS_PER_TOKEN {
+                    rms_norm_into(h.row_mut(0), x.row(0), w.view(), 1e-5);
+                    acc += h[[0, 0]] + h[[0, 575]];
+                }
+            }
+            (t0.elapsed().as_nanos() as f64 / ITERS as f64, acc)
+        };
+        let _ = run_alloc(&mut h);
+        let _ = run_into(&mut h);
+        let (mut alloc_ns, mut into_ns, mut ctl_ns) = (Vec::new(), Vec::new(), Vec::new());
+        for trial in 0..TRIALS {
+            // Rotate which side runs first to cancel ordering bias.
+            let (a, i, c) = match trial % 3 {
+                0 => {
+                    let a = run_alloc(&mut h);
+                    let i = run_into(&mut h);
+                    let c = run_alloc(&mut h);
+                    (a, i, c)
+                }
+                1 => {
+                    let i = run_into(&mut h);
+                    let c = run_alloc(&mut h);
+                    let a = run_alloc(&mut h);
+                    (a, i, c)
+                }
+                _ => {
+                    let c = run_alloc(&mut h);
+                    let a = run_alloc(&mut h);
+                    let i = run_into(&mut h);
+                    (a, i, c)
+                }
             };
-            assert_eq!(old.1, new.1, "checksum mismatch");
+            assert_eq!(a.1.to_bits(), i.1.to_bits(), "checksum mismatch");
+            assert_eq!(a.1.to_bits(), c.1.to_bits(), "control checksum mismatch");
             println!(
-                "trial {trial}: old {:?} ({:.0} ns/token, {:.0} ns/call) new {:?} ({:.0} ns/token, {:.0} ns/call) speedup {:.2}x checksum {}",
-                old.0,
-                old.0.as_nanos() as f64 / ITERS as f64,
-                old.0.as_nanos() as f64 / (ITERS * CALLS_PER_TOKEN) as f64,
-                new.0,
-                new.0.as_nanos() as f64 / ITERS as f64,
-                new.0.as_nanos() as f64 / (ITERS * CALLS_PER_TOKEN) as f64,
-                old.0.as_secs_f64() / new.0.as_secs_f64(),
-                old.1
+                "trial {trial}: alloc {:.0} ns/token into {:.0} ns/token control {:.0} ns/token",
+                a.0, i.0, c.0
             );
+            alloc_ns.push(a.0);
+            into_ns.push(i.0);
+            ctl_ns.push(c.0);
         }
+        let median = |v: &mut Vec<f64>| {
+            v.sort_by(|a, b| a.total_cmp(b));
+            v[v.len() / 2]
+        };
+        let (a, i, c) = (median(&mut alloc_ns), median(&mut into_ns), median(&mut ctl_ns));
+        println!(
+            "median ns/token (61 calls): alloc {a:.0} into {i:.0} control {c:.0};              speedup {:.3}x, control ratio {:.3}x; per call alloc {:.0} ns into {:.0} ns",
+            a / i,
+            a / c,
+            a / CALLS_PER_TOKEN as f64,
+            i / CALLS_PER_TOKEN as f64
+        );
     }
 
     #[test]
