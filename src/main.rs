@@ -292,8 +292,56 @@ fn rope(x: &mut Array3<f32>, table: &[Vec<(f32, f32)>]) {
     }
 }
 
+/// Dot product, used for attention scores (`q · K[j]`, head_dim 64
+/// at SmolLM2-135M shape, 30 layers × 9 heads × kv_len calls per
+/// decode token).
+///
+/// The old form, `a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()`,
+/// is a single sequential f32 accumulation: the compiler may not
+/// reassociate floating-point addition, so the loop is bound by
+/// add latency and cannot auto-vectorise. Two costs stack here:
+/// ndarray's strided iterator (~45 ns/dot at head_dim 64 on the
+/// bench VM vs ~25 ns for the same sequential sum over slices),
+/// and the dependency chain itself (a slice-based sequential sum
+/// is no faster than a slice iterator sum, ~1.00x). So the
+/// contiguous fast path sums into 8 independent
+/// lane accumulators over `chunks_exact(8)` and tree-combines
+/// them, which lets the compiler emit packed multiply/add
+/// (2× SSE/NEON vectors) and breaks the chain. Non-contiguous
+/// views keep the old sequential iterator form.
+///
+/// Numerics: this is NOT bitwise identical to the sequential sum —
+/// the addition order changes. Both are summation orders of the
+/// same products, so the difference is bounded by the usual
+/// summation error term, O(n · eps · Σ|xᵢ·yᵢ|) with eps = 2⁻²³;
+/// in fact the lane order has a shorter worst-case chain
+/// (n/8 sequential adds per lane + 3 tree levels) than the old
+/// n-deep chain, so its worst-case error bound is smaller. Tests
+/// assert the bound against the old implementation and an f64
+/// reference. NaN inputs still yield NaN; length mismatch still
+/// truncates to the shorter input, as `zip` did.
 fn dot(a: ArrayView1<f32>, b: ArrayView1<f32>) -> f32 {
-    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
+    match (a.as_slice(), b.as_slice()) {
+        (Some(a), Some(b)) => {
+            let n = a.len().min(b.len());
+            let (a, b) = (&a[..n], &b[..n]);
+            let mut acc = [0.0f32; 8];
+            let mut ca = a.chunks_exact(8);
+            let mut cb = b.chunks_exact(8);
+            for (x, y) in (&mut ca).zip(&mut cb) {
+                for i in 0..8 {
+                    acc[i] += x[i] * y[i];
+                }
+            }
+            let mut sum =
+                ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
+            for (x, y) in ca.remainder().iter().zip(cb.remainder()) {
+                sum += x * y;
+            }
+            sum
+        }
+        _ => a.iter().zip(b.iter()).map(|(x, y)| x * y).sum(),
+    }
 }
 
 /// One attention head: softmax(q·K[0..upto] * scale) · V[0..upto],
@@ -307,9 +355,9 @@ fn dot(a: ArrayView1<f32>, b: ArrayView1<f32>) -> f32 {
 /// exps in place in a caller-owned scratch Vec reused across heads
 /// and layers, and the weighted V sum accumulates directly into the
 /// caller's `attn` row segment. Arithmetic order is unchanged
-/// (same dot order, same max/exp/sum order, same j-outer
-/// accumulation), so results are bitwise identical (asserted in
-/// tests).
+/// (same max/exp/sum order, same j-outer accumulation), so results
+/// are bitwise identical to the old form given the same `dot`
+/// (asserted in tests).
 fn attend_head(
     q_h: ArrayView1<f32>,
     k: ArrayView2<f32>, // [max_len, head_dim] for this KV head
@@ -1422,6 +1470,136 @@ mod tests {
                     old.0.as_secs_f64() / new.0.as_secs_f64(),
                     old.0.as_secs_f64() / ctl.0.as_secs_f64(),
                     old.1
+                );
+            }
+        }
+    }
+
+    /// Old sequential dot, kept only as the error reference and
+    /// bench baseline for the lane-accumulator `dot`.
+    fn dot_old(a: ArrayView1<f32>, b: ArrayView1<f32>) -> f32 {
+        a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
+    }
+
+    #[test]
+    fn dot_within_summation_error_bound() {
+        // The lane order is not bitwise identical to the sequential
+        // sum; assert instead that both stay within the standard
+        // summation bound O(n * eps * sum|x_i*y_i|) of the f64
+        // reference, and of each other. Lengths cover empty, below /
+        // at / above the 8-lane chunk, head_dim 64, and hidden 576.
+        for len in [0, 1, 7, 8, 9, 63, 64, 65, 576] {
+            let a = Array1::from_shape_fn(len, |i| (((i * 37 % 101) as f32) - 50.0) / 7.0);
+            let b = Array1::from_shape_fn(len, |i| (((i * 53 % 89) as f32) - 44.0) / 9.0);
+            let exact: f64 = a.iter().zip(b.iter()).map(|(x, y)| *x as f64 * *y as f64).sum();
+            let sum_abs: f64 = a
+                .iter()
+                .zip(b.iter())
+                .map(|(x, y)| (*x as f64 * *y as f64).abs())
+                .sum();
+            let bound = 2.0 * len as f64 * f32::EPSILON as f64 * sum_abs + 1e-30;
+            let new = dot(a.view(), b.view()) as f64;
+            let old = dot_old(a.view(), b.view()) as f64;
+            assert!((new - exact).abs() <= bound, "len={len} new={new} exact={exact}");
+            assert!((old - exact).abs() <= bound, "len={len} old={old} exact={exact}");
+            assert!((new - old).abs() <= 2.0 * bound, "len={len} new={new} old={old}");
+        }
+        // Cancellation-heavy: large terms nearly cancelling, where
+        // reassociation error is largest relative to the result.
+        let a = Array1::from_shape_fn(64, |i| if i % 2 == 0 { 1e6 } else { -1e6 + i as f32 });
+        let b = Array1::from_shape_fn(64, |i| 1.0 + (i % 5) as f32 / 3.0);
+        let exact: f64 = a.iter().zip(b.iter()).map(|(x, y)| *x as f64 * *y as f64).sum();
+        let sum_abs: f64 = a.iter().zip(b.iter()).map(|(x, y)| (*x as f64 * *y as f64).abs()).sum();
+        let bound = 2.0 * 64.0 * f32::EPSILON as f64 * sum_abs;
+        assert!((dot(a.view(), b.view()) as f64 - exact).abs() <= bound);
+        // Non-contiguous views take the sequential fallback and are
+        // bitwise identical to the old implementation.
+        let a2 = Array2::from_shape_fn((128, 2), |(r, _)| ((r * 37 % 101) as f32 - 50.0) / 7.0);
+        let b2 = Array2::from_shape_fn((128, 2), |(r, _)| ((r * 53 % 89) as f32 - 44.0) / 9.0);
+        assert_eq!(
+            dot(a2.column(0), b2.column(0)).to_bits(),
+            dot_old(a2.column(0), b2.column(0)).to_bits()
+        );
+        // Length mismatch truncates to the shorter input, as zip did.
+        let short = Array1::from_vec(vec![1.0, 2.0, 3.0]);
+        let long = Array1::from_vec(vec![4.0, 5.0, 6.0, 100.0]);
+        assert_eq!(dot(short.view(), long.view()), 32.0);
+        // NaN propagates.
+        let nan = Array1::from_vec(vec![1.0, f32::NAN]);
+        assert!(dot(nan.view(), short.slice(s![..2])).is_nan());
+    }
+
+    /// Attention-score shape: head_dim 64, K buffers distinct per
+    /// (layer, kv head) = 30 x 3, q per query head shared across
+    /// layers as an approximation of the decode working set. Three
+    /// sides per trial — old, new, old again as identical-code
+    /// control — order rotated per trial. Checksums differ in the
+    /// last bits (reassociation), so they are compared within a
+    /// relative tolerance, not bitwise. Run:
+    /// cargo test --release dot_bench -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn dot_bench() {
+        const LAYERS: usize = 30;
+        const HEADS: usize = 9;
+        const KV_HEADS: usize = 3;
+        const HEAD_DIM: usize = 64;
+        let qs: Vec<Array1<f32>> = (0..HEADS)
+            .map(|h| {
+                Array1::from_shape_fn(HEAD_DIM, |i| {
+                    (((h * HEAD_DIM + i) * 37 % 101) as f32 - 50.0) / 7.0
+                })
+            })
+            .collect();
+        for (kv_len, tokens) in [(16usize, 200usize), (128, 25), (512, 6)] {
+            let cache: Vec<Array2<f32>> = (0..LAYERS * KV_HEADS)
+                .map(|n| {
+                    Array2::from_shape_fn((kv_len, HEAD_DIM), |(r, i)| {
+                        (((n * kv_len * HEAD_DIM + r * HEAD_DIM + i) * 53 % 89) as f32 - 44.0)
+                            / 9.0
+                    })
+                })
+                .collect();
+            let run = |f: fn(ArrayView1<f32>, ArrayView1<f32>) -> f32| {
+                let mut acc = 0.0f32;
+                let t0 = Instant::now();
+                for _ in 0..tokens {
+                    for li in 0..LAYERS {
+                        for hh in 0..HEADS {
+                            let k = &cache[li * KV_HEADS + hh / (HEADS / KV_HEADS)];
+                            for j in 0..kv_len {
+                                acc += f(qs[hh].view(), k.row(j));
+                            }
+                        }
+                    }
+                }
+                (t0.elapsed(), acc)
+            };
+            let _ = run(dot_old);
+            let _ = run(dot);
+            let dots = (tokens * LAYERS * HEADS * kv_len) as f64;
+            for trial in 0..7 {
+                let sides: [&str; 3] = match trial % 3 {
+                    0 => ["old", "new", "ctl"],
+                    1 => ["new", "ctl", "old"],
+                    _ => ["ctl", "old", "new"],
+                };
+                let mut res: [Option<(std::time::Duration, f32)>; 3] = [None, None, None];
+                for side in sides {
+                    let r = if side == "new" { run(dot) } else { run(dot_old) };
+                    res[match side { "old" => 0, "new" => 1, _ => 2 }] = Some(r);
+                }
+                let (old, new, ctl) = (res[0].unwrap(), res[1].unwrap(), res[2].unwrap());
+                assert_eq!(old.1.to_bits(), ctl.1.to_bits(), "control checksum mismatch");
+                let rel = ((new.1 - old.1) / old.1).abs();
+                assert!(rel < 1e-4, "checksum rel diff {rel}");
+                println!(
+                    "kv={kv_len} trial {trial}: old {:.1} ns/dot new {:.1} ns/dot speedup {:.2}x control(old/old) {:.2}x checksum_rel_diff {:.2e}",
+                    old.0.as_nanos() as f64 / dots,
+                    new.0.as_nanos() as f64 / dots,
+                    old.0.as_secs_f64() / new.0.as_secs_f64(),
+                    old.0.as_secs_f64() / ctl.0.as_secs_f64(),
+                    rel
                 );
             }
         }
