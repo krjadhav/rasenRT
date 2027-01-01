@@ -397,15 +397,68 @@ fn attend_head(
 /// are bitwise identical to the allocating form, including when the
 /// scratch starts full of stale/NaN values: beta=0 overwrites, it
 /// does not accumulate (asserted in tests). Note the gemm itself
-/// still allocates one packing buffer per call (measured in tests;
-/// the old `dot` form paid that plus the output buffer), so this
-/// removes the output allocations, not yet every allocation. The
-/// o/mlp results still
+/// still allocates one packing buffer per call (measured in tests),
+/// which is why decode (`t = 1`) no longer routes through here —
+/// see `proj_into`/`gemv_into` below; this remains the prefill
+/// path. The o/mlp results still
 /// land in a reused [t, d] temporary and are added into `x`
 /// elementwise afterwards, rather than accumulating into `x` with
 /// beta=1, so the residual-add arithmetic is unchanged too.
 fn matmul_into(mut out: ArrayViewMut2<f32>, a: ArrayView2<f32>, b: ArrayView2<f32>) {
     ndarray::linalg::general_mat_mul(1.0, &a, &b, 0.0, &mut out);
+}
+
+/// Matrix-vector product into caller-owned scratch: `out = w · x`,
+/// with `w` in its stored `[dout, din]` orientation (rows are output
+/// features, each row contiguous in the loaded weights).
+///
+/// This is the decode (`t = 1`) shape of every projection in
+/// `forward`. Routing it through the gemm (`matmul_into` on a
+/// `[1, din]` matrix) makes ndarray allocate one packing buffer per
+/// call — measured exactly in tests — i.e. 7 packing allocations per
+/// layer per token, 210 per token at SmolLM2-135M shape (30 layers),
+/// even though a single row needs no packing: each output is just `dot(w.row(i), x)`, reusing the
+/// 8-lane `dot` above. This allocates nothing and touches each
+/// weight exactly once, which is the access pattern a single-core
+/// on-device decode wants anyway.
+///
+/// Numerics: NOT bitwise identical to the gemm. The products are the
+/// same, but the summation order is `dot`'s lane order rather than
+/// the gemm kernel's, so results differ by ordinary f32 summation
+/// error, O(din · eps · Σ|wᵢ·xᵢ|) per output. Tests bound the
+/// difference against both the gemm and an f64 reference; they do
+/// not claim bitwise equality. `out` is fully overwritten.
+fn gemv_into(mut out: ArrayViewMut1<f32>, w: ArrayView2<f32>, x: ArrayView1<f32>) {
+    assert_eq!(out.len(), w.nrows());
+    assert_eq!(x.len(), w.ncols());
+    match (out.as_slice_mut(), w.as_slice(), x.as_slice()) {
+        (Some(out), Some(w), Some(_)) if !x.is_empty() => {
+            for (o, row) in out.iter_mut().zip(w.chunks_exact(x.len())) {
+                *o = dot(ArrayView1::from(row), x);
+            }
+        }
+        _ => {
+            for (o, row) in out.iter_mut().zip(w.rows()) {
+                *o = dot(row, x);
+            }
+        }
+    }
+}
+
+/// One projection `out = a · wᵀ` into caller-owned scratch, with `w`
+/// in stored `[dout, din]` orientation. Prefill (`t > 1`) keeps the
+/// gemm exactly as before (bitwise unchanged); decode (`t = 1`)
+/// takes the allocation-free `gemv_into` path instead of paying a
+/// gemm packing allocation per projection. See `gemv_into` for the
+/// numerics caveat: decode results differ from the gemm path by
+/// summation-order error only, bounded in tests.
+fn proj_into(mut out: ArrayViewMut2<f32>, a: ArrayView2<f32>, w: ArrayView2<f32>) {
+    if a.nrows() == 1 {
+        assert_eq!(out.shape(), [1, w.nrows()]);
+        gemv_into(out.row_mut(0), w, a.row(0));
+    } else {
+        matmul_into(out, a, w.t());
+    }
 }
 
 fn forward(model: &Model, tokens: &[u32], cache: &mut Cache) -> Array1<f32> {
@@ -431,8 +484,9 @@ fn forward(model: &Model, tokens: &[u32], cache: &mut Cache) -> Array1<f32> {
     // attend_head accumulates into it, and `scores` grows once to the
     // longest KV length seen. The matmul outputs (q/k/v, gate/up,
     // and the shared o/mlp temporary `tmp`) are likewise allocated
-    // once here and fully overwritten by matmul_into each layer
-    // (beta=0), removing 7 allocations per layer per token. Sizes
+    // once here and fully overwritten by proj_into each layer,
+    // removing 7 output allocations per layer per token (and, at
+    // t = 1, the 7 gemm packing allocations too). Sizes
     // come from the config/first layer, as every layer of a model
     // shares these shapes; a layer with different projection shapes
     // would panic in general_mat_mul instead of silently working.
@@ -461,24 +515,24 @@ fn forward(model: &Model, tokens: &[u32], cache: &mut Cache) -> Array1<f32> {
                 c.rms_norm_eps,
             );
         }
-        matmul_into(
+        proj_into(
             q.view_mut().into_shape_with_order((t, d)).unwrap(),
             h.view(),
-            layer.q_proj.t(),
+            layer.q_proj.view(),
         );
-        matmul_into(
+        proj_into(
             k.view_mut()
                 .into_shape_with_order((t, n_kv * head_dim))
                 .unwrap(),
             h.view(),
-            layer.k_proj.t(),
+            layer.k_proj.view(),
         );
-        matmul_into(
+        proj_into(
             v.view_mut()
                 .into_shape_with_order((t, n_kv * head_dim))
                 .unwrap(),
             h.view(),
-            layer.v_proj.t(),
+            layer.v_proj.view(),
         );
         rope(&mut q, &rope_table);
         rope(&mut k, &rope_table);
@@ -517,7 +571,7 @@ fn forward(model: &Model, tokens: &[u32], cache: &mut Cache) -> Array1<f32> {
                 );
             }
         }
-        matmul_into(tmp.view_mut(), attn.view(), layer.o_proj.t());
+        proj_into(tmp.view_mut(), attn.view(), layer.o_proj.view());
         x += &tmp;
 
         // --- MLP block (SwiGLU) ---
@@ -529,10 +583,10 @@ fn forward(model: &Model, tokens: &[u32], cache: &mut Cache) -> Array1<f32> {
                 c.rms_norm_eps,
             );
         }
-        matmul_into(gate.view_mut(), h.view(), layer.gate_proj.t());
-        matmul_into(up.view_mut(), h.view(), layer.up_proj.t());
+        proj_into(gate.view_mut(), h.view(), layer.gate_proj.view());
+        proj_into(up.view_mut(), h.view(), layer.up_proj.view());
         silu_mul(gate.view_mut(), up.view());
-        matmul_into(tmp.view_mut(), gate.view(), layer.down_proj.t());
+        proj_into(tmp.view_mut(), gate.view(), layer.down_proj.view());
         x += &tmp;
     }
     cache.len = pos + t;
@@ -540,7 +594,15 @@ fn forward(model: &Model, tokens: &[u32], cache: &mut Cache) -> Array1<f32> {
     // final norm + lm_head (tied to embeddings); `h` is dead after the
     // layer loop, so its last row is the norm output scratch.
     rms_norm_into(h.row_mut(t - 1), x.row(t - 1), model.norm.view(), c.rms_norm_eps);
-    h.row(t - 1).dot(&model.embed.t())
+    // lm_head is a single-row projection at any t, so it takes the
+    // same gemv path into the returned logits buffer. (The old
+    // `dot` form allocated only that buffer too — measured — so
+    // this saves no allocation here; it keeps one projection
+    // kernel and measured indistinguishable in speed, see
+    // gemv_bench. The logits allocation itself remains.)
+    let mut logits = Array1::<f32>::zeros(model.embed.nrows());
+    gemv_into(logits.view_mut(), model.embed.view(), h.row(t - 1));
+    logits
 }
 
 // ---------------------------------------------------------------------------
@@ -2141,29 +2203,51 @@ mod tests {
     }
 
     #[test]
-    fn forward_matmul_scratch_matches_old_bitwise() {
-        // Prefill then several decode steps on a synthetic model:
-        // logits and the KV cache contents must be bitwise identical
-        // to the allocating forward at every step, proving reused
-        // scratch never leaks stale values across layers or tokens.
+    fn forward_gemv_decode_within_error_of_old() {
+        // Prefill then several decode steps on a synthetic model,
+        // against the allocating gemm forward. Prefill projections
+        // are still gemm, so the prefill KV cache must be bitwise
+        // identical; decode projections are gemv, whose summation
+        // order differs, so decode logits/KV are asserted within a
+        // small absolute tolerance instead of bitwise, and the
+        // greedy argmax must agree at every step. This also proves
+        // reused scratch never leaks stale values across layers or
+        // tokens (a leak would show up as a large difference).
         let model = synthetic_model(3, 64, 4, 2, 128, 97);
         let mut cache_new = Cache::new(&model, 16);
         let mut cache_old = Cache::new(&model, 16);
-        for tokens in [&[1u32, 5, 9, 3][..], &[7][..], &[42][..], &[7][..]] {
+        for (step, tokens) in [&[1u32, 5, 9, 3][..], &[7][..], &[42][..], &[7][..]]
+            .iter().enumerate()
+        {
             let new = forward(&model, tokens, &mut cache_new);
             let old = forward_allocating(&model, tokens, &mut cache_old);
-            assert_eq!(bits(new.view()), bits(old.view()), "tokens={tokens:?}");
+            let max_diff = new.iter().zip(old.iter())
+                .map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+            println!("step {step} tokens={tokens:?} max|logit diff| {max_diff:.3e}");
+            assert!(max_diff < 1e-4, "step {step} max logit diff {max_diff}");
+            let argmax = |v: &Array1<f32>| v.iter().enumerate()
+                .max_by(|(_, a), (_, b)| a.total_cmp(b)).unwrap().0;
+            assert_eq!(argmax(&new), argmax(&old), "step {step} argmax");
             for li in 0..model.layers.len() {
-                assert!(cache_new.k[li].iter().zip(cache_old.k[li].iter())
-                    .all(|(x, y)| x.to_bits() == y.to_bits()));
-                assert!(cache_new.v[li].iter().zip(cache_old.v[li].iter())
-                    .all(|(x, y)| x.to_bits() == y.to_bits()));
+                for (new_cache, old_cache) in
+                    [(&cache_new.k[li], &cache_old.k[li]), (&cache_new.v[li], &cache_old.v[li])]
+                {
+                    if step == 0 {
+                        assert!(new_cache.iter().zip(old_cache.iter())
+                            .all(|(x, y)| x.to_bits() == y.to_bits()),
+                            "prefill KV must be bitwise identical");
+                    } else {
+                        let kv_diff = new_cache.iter().zip(old_cache.iter())
+                            .map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+                        assert!(kv_diff < 1e-5, "step {step} layer {li} KV diff {kv_diff}");
+                    }
+                }
             }
         }
     }
 
     #[test]
-    fn forward_matmul_scratch_alloc_counts() {
+    fn forward_decode_alloc_counts() {
         // 30 layers (SmolLM2-135M layer count; smaller widths, which
         // do not affect the count): one decode forward after a
         // 4-token prefill, counted with the test allocator. Run
@@ -2180,23 +2264,26 @@ mod tests {
         let old = forward_allocating(&model, &[7], &mut cache_old);
         let old_allocs = crate::alloc_count::snapshot() - before;
         println!("decode forward allocs: old {old_allocs} new {new_allocs}");
-        assert_eq!(bits(new.view()), bits(old.view()));
-        // 7 matmul-output allocations per layer x 30 layers = 210
-        // removed, minus the 6 scratch buffers now allocated once
-        // per forward: net -204. What remains is dominated by one
-        // packing-buffer allocation inside each gemm call itself
-        // (210, present in the old `dot` form too; verified below),
-        // plus 14 fixed: rope table (2), x/h/attn (3), scratch (6),
-        // scores growth (1), logits buffer + its gemv packing (2).
-        assert_eq!(old_allocs - new_allocs, 204);
-        assert_eq!(new_allocs, 224);
+        let max_diff = new.iter().zip(old.iter())
+            .map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-4, "decode logit diff {max_diff}");
+        // Per layer, the old form paid 7 matmul-output allocations
+        // plus 7 gemm packing allocations; both are gone now
+        // (scratch reuse, then the t=1 gemv path), i.e. 420 removed
+        // over 30 layers, minus the 6 scratch buffers allocated
+        // once per forward: net -414, 428 -> 14. The remaining 14
+        // are fixed per-forward buffers (rope table, x/h/attn, the
+        // reused projection scratch, scores growth, the returned
+        // logits) — no per-layer allocation is left; hoisting
+        // those out of `forward` is the next step to zero.
+        assert_eq!(old_allocs - new_allocs, 414);
+        assert_eq!(new_allocs, 14);
         assert_eq!(old_allocs, 428);
-        // One gemm call, allocating vs into-scratch: `dot` pays for
-        // its output buffer plus the gemm packing buffer;
-        // `matmul_into` pays only the packing buffer. That packing
-        // allocation is the next thing between here and zero
-        // allocations per token (a t=1 gemv path that does not pack
-        // would remove it).
+        // One projection call each way: allocating `dot` pays for
+        // its output buffer plus the gemm packing buffer,
+        // `matmul_into` pays only the packing buffer, and the t=1
+        // `proj_into`/`gemv_into` path (and ndarray's
+        // general_mat_vec_mul) pay nothing.
         let a = Array2::<f32>::zeros((1, 64));
         let w = Array2::<f32>::zeros((128, 64));
         let mut out = Array2::<f32>::zeros((1, 128));
@@ -2208,6 +2295,14 @@ mod tests {
         let dotted = a.dot(&w.t());
         assert_eq!(crate::alloc_count::snapshot() - before, 2);
         assert_eq!(out, dotted);
+        proj_into(out.view_mut(), a.view(), w.view());
+        let before = crate::alloc_count::snapshot();
+        proj_into(out.view_mut(), a.view(), w.view());
+        assert_eq!(crate::alloc_count::snapshot() - before, 0);
+        let before = crate::alloc_count::snapshot();
+        ndarray::linalg::general_mat_vec_mul(
+            1.0, &w.view(), &a.row(0), 0.0, &mut out.row_mut(0));
+        assert_eq!(crate::alloc_count::snapshot() - before, 0);
     }
 
     /// SmolLM2-135M decode matmul sequence: per token, 30 layers of
@@ -2319,6 +2414,264 @@ mod tests {
             o / n,
             o / c
         );
+    }
+
+
+    #[test]
+    fn gemv_into_within_summation_error_bound() {
+        // Decode projection shapes (q/o 576x576, k/v 192x576,
+        // gate/up 1536x576, down 576x1536) plus odd/small shapes.
+        // NOT bitwise vs the gemm: assert each output stays within
+        // the standard summation bound of the f64 reference, and
+        // within twice that bound of the gemm result. Destination
+        // starts NaN-filled: gemv must overwrite, never accumulate.
+        for (dout, din) in [(576, 576), (192, 576), (1536, 576), (576, 1536), (5, 7), (1, 1), (7, 5)] {
+            let x = Array1::from_shape_fn(din, |i| ((i * 37 % 101) as f32 - 50.0) / 61.0);
+            let w = Array2::from_shape_fn((dout, din), |(r, c)| {
+                (((r * din + c) * 53 % 89) as f32 - 44.0) / 977.0
+            });
+            let gemm = x.view().insert_axis(ndarray::Axis(0)).dot(&w.t());
+            let mut out = Array1::from_elem(dout, f32::NAN);
+            gemv_into(out.view_mut(), w.view(), x.view());
+            let mut max_vs_gemm = 0.0f64;
+            let mut max_vs_exact = 0.0f64;
+            for r in 0..dout {
+                let exact: f64 = w.row(r).iter().zip(x.iter()).map(|(a, b)| *a as f64 * *b as f64).sum();
+                let sum_abs: f64 = w.row(r).iter().zip(x.iter())
+                    .map(|(a, b)| (*a as f64 * *b as f64).abs()).sum();
+                let bound = 4.0 * din as f64 * f32::EPSILON as f64 * sum_abs + 1e-30;
+                assert!((out[r] as f64 - exact).abs() <= bound,
+                    "shape {dout}x{din} row {r}: gemv {} exact {exact} bound {bound}", out[r]);
+                assert!((out[r] as f64 - gemm[[0, r]] as f64).abs() <= 2.0 * bound,
+                    "shape {dout}x{din} row {r}: gemv {} gemm {}", out[r], gemm[[0, r]]);
+                max_vs_gemm = max_vs_gemm.max((out[r] as f64 - gemm[[0, r]] as f64).abs());
+                max_vs_exact = max_vs_exact.max((out[r] as f64 - exact).abs());
+            }
+            println!("gemv {dout}x{din}: max|gemv-gemm| {max_vs_gemm:.3e} max|gemv-exact| {max_vs_exact:.3e}");
+        }
+        // proj_into: t > 1 is the old gemm, bitwise; t = 1 is gemv, bitwise.
+        let w = Array2::from_shape_fn((192, 576), |(r, c)| (((r * 576 + c) * 53 % 89) as f32 - 44.0) / 977.0);
+        let a5 = Array2::from_shape_fn((5, 576), |(r, c)| (((r * 576 + c) * 37 % 101) as f32 - 50.0) / 61.0);
+        let mut out5 = Array2::from_elem((5, 192), f32::NAN);
+        let mut ref5 = Array2::from_elem((5, 192), f32::NAN);
+        proj_into(out5.view_mut(), a5.view(), w.view());
+        matmul_into(ref5.view_mut(), a5.view(), w.t());
+        assert!(out5.iter().zip(ref5.iter()).all(|(x, y)| x.to_bits() == y.to_bits()));
+        let mut out1 = Array2::from_elem((1, 192), f32::NAN);
+        proj_into(out1.view_mut(), a5.slice(s![..1, ..]), w.view());
+        let mut gemv1 = Array1::from_elem(192, f32::NAN);
+        gemv_into(gemv1.view_mut(), w.view(), a5.row(0));
+        assert!(out1.row(0).iter().zip(gemv1.iter()).all(|(x, y)| x.to_bits() == y.to_bits()));
+        // Exact allocation counts, one decode token's worth of calls
+        // (210 = 7 projections x 30 layers) at q shape, plus the
+        // ndarray mat-vec alternative for comparison. Single-threaded.
+        let x = Array1::from_shape_fn(576, |i| ((i * 37 % 101) as f32 - 50.0) / 61.0);
+        let wq = Array2::from_shape_fn((576, 576), |(r, c)| (((r * 576 + c) * 53 % 89) as f32 - 44.0) / 977.0);
+        let mut out = Array1::<f32>::zeros(576);
+        gemv_into(out.view_mut(), wq.view(), x.view());
+        let before = crate::alloc_count::snapshot();
+        for _ in 0..210 {
+            gemv_into(out.view_mut(), wq.view(), x.view());
+        }
+        assert_eq!(crate::alloc_count::snapshot() - before, 0, "gemv_into must not allocate");
+        let a1 = x.view().insert_axis(ndarray::Axis(0)).to_owned();
+        let mut out2 = Array2::<f32>::zeros((1, 576));
+        proj_into(out2.view_mut(), a1.view(), wq.view());
+        let before = crate::alloc_count::snapshot();
+        for _ in 0..210 {
+            proj_into(out2.view_mut(), a1.view(), wq.view());
+        }
+        assert_eq!(crate::alloc_count::snapshot() - before, 0, "proj_into t=1 must not allocate");
+        let before = crate::alloc_count::snapshot();
+        for _ in 0..210 {
+            ndarray::linalg::general_mat_vec_mul(1.0, &wq.view(), &x.view(), 0.0, &mut out.view_mut());
+        }
+        let vec_allocs = crate::alloc_count::snapshot() - before;
+        println!("general_mat_vec_mul allocs per 210 calls: {vec_allocs}");
+        assert!(out.iter().all(|v| v.is_finite()));
+    }
+
+    /// Decode projection sequence at SmolLM2-135M shape (as
+    /// matmul_scratch_bench: 30 layers of q/k/v/o/gate/up/down at
+    /// t=1, one layer's weights reused so they stay cache-hot —
+    /// isolates kernel + allocation cost, not end-to-end tok/s),
+    /// three ways: gemm into scratch (previous main), ndarray
+    /// general_mat_vec_mul into scratch, hand-rolled gemv_into,
+    /// plus gemm again as identical-code control. Order rotated
+    /// per trial, medians reported. Then the lm_head shape
+    /// (16384x576, a third of SmolLM2's 49152 vocab) the same way:
+    /// allocating dot (previous main) vs vec-mul vs gemv.
+    /// Run: cargo test --release gemv_bench -- --ignored --nocapture --test-threads=1
+    #[test]
+    #[ignore]
+    fn gemv_bench() {
+        const TOKENS: usize = 20;
+        const TRIALS: usize = 9;
+        fn proj_mode(mode: usize, mut out: ArrayViewMut2<f32>, a: ArrayView2<f32>, w: ArrayView2<f32>) {
+            match mode {
+                0 => matmul_into(out, a, w.t()),
+                1 => ndarray::linalg::general_mat_vec_mul(
+                    1.0, &w, &a.row(0), 0.0, &mut out.row_mut(0)),
+                _ => proj_into(out, a, w),
+            }
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn run_seq(
+            mode: usize, layer: &Layer, h: &Array2<f32>, attn: &Array2<f32>,
+            x0: &Array2<f32>, x: &mut Array2<f32>, q: &mut Array2<f32>,
+            k: &mut Array2<f32>, v: &mut Array2<f32>, gate: &mut Array2<f32>,
+            up: &mut Array2<f32>, tmp: &mut Array2<f32>,
+        ) -> (f64, f32) {
+            let mut acc = 0.0f32;
+            let t0 = Instant::now();
+            for _ in 0..20 {
+                x.assign(x0);
+                for _ in 0..30 {
+                    proj_mode(mode, q.view_mut(), h.view(), layer.q_proj.view());
+                    proj_mode(mode, k.view_mut(), h.view(), layer.k_proj.view());
+                    proj_mode(mode, v.view_mut(), h.view(), layer.v_proj.view());
+                    acc += q[[0, 0]] + k[[0, 0]] + v[[0, 0]];
+                    proj_mode(mode, tmp.view_mut(), attn.view(), layer.o_proj.view());
+                    *x += &*tmp;
+                    proj_mode(mode, gate.view_mut(), h.view(), layer.gate_proj.view());
+                    proj_mode(mode, up.view_mut(), h.view(), layer.up_proj.view());
+                    silu_mul(gate.view_mut(), up.view());
+                    proj_mode(mode, tmp.view_mut(), gate.view(), layer.down_proj.view());
+                    *x += &*tmp;
+                }
+                acc += x[[0, 0]] + x[[0, 575]];
+            }
+            (t0.elapsed().as_nanos() as f64 / 20.0, acc)
+        }
+        let model = synthetic_model(1, 576, 9, 3, 1536, 97);
+        let layer = &model.layers[0];
+        let h = Array2::from_shape_fn((1, 576), |(_, i)| ((i * 37 % 101) as f32 - 50.0) / 61.0);
+        let attn = h.clone();
+        let x0 = h.clone();
+        let mut x = x0.clone();
+        let mut q = Array2::<f32>::zeros((1, 576));
+        let mut k = Array2::<f32>::zeros((1, 192));
+        let mut v = Array2::<f32>::zeros((1, 192));
+        let mut gate = Array2::<f32>::zeros((1, 1536));
+        let mut up = Array2::<f32>::zeros((1, 1536));
+        let mut tmp = Array2::<f32>::zeros((1, 576));
+        let mut run = |mode: usize, x: &mut Array2<f32>| {
+            run_seq(mode, layer, &h, &attn, &x0, x, &mut q, &mut k, &mut v,
+                    &mut gate, &mut up, &mut tmp)
+        };
+        for mode in 0..3 {
+            let _ = run(mode, &mut x);
+        }
+        for mode in 0..3 {
+            let before = crate::alloc_count::snapshot();
+            let _ = run(mode, &mut x);
+            println!("mode {mode} allocs/token-equivalent: {}",
+                     (crate::alloc_count::snapshot() - before) / TOKENS);
+        }
+        let names = ["gemm", "vec_mul", "gemv", "control"];
+        let mut ns: [Vec<f64>; 4] = Default::default();
+        for trial in 0..TRIALS {
+            let order: [usize; 4] = match trial % 4 {
+                0 => [0, 1, 2, 3],
+                1 => [1, 2, 3, 0],
+                2 => [2, 3, 0, 1],
+                _ => [3, 0, 1, 2],
+            };
+            let mut res = [(0.0f64, 0.0f32); 4];
+            for side in order {
+                res[side] = run(if side == 3 { 0 } else { side }, &mut x);
+            }
+            // Control is the same gemm code twice; on this VM its
+            // checksum is not bitwise reproducible across calls
+            // (observed 4 ulp), so compare within tolerance too.
+            let ctl_rel = ((res[3].1 - res[0].1) / res[0].1).abs();
+            assert!(ctl_rel < 1e-5, "control checksum rel diff {ctl_rel}");
+            for side in 1..3 {
+                let rel = ((res[side].1 - res[0].1) / res[0].1).abs();
+                assert!(rel < 1e-4, "{} checksum rel diff {rel}", names[side]);
+            }
+            println!("trial {trial}: gemm {:.0} vec_mul {:.0} gemv {:.0} control {:.0} ns/token",
+                     res[0].0, res[1].0, res[2].0, res[3].0);
+            for side in 0..4 {
+                ns[side].push(res[side].0);
+            }
+        }
+        let median = |v: &mut Vec<f64>| {
+            v.sort_by(|a, b| a.total_cmp(b));
+            v[v.len() / 2]
+        };
+        let m: Vec<f64> = ns.iter_mut().map(|v| median(v)).collect();
+        println!("MEDIAN ns/token: gemm {:.0} vec_mul {:.0} gemv {:.0} control {:.0}; \
+                  gemm/gemv {:.3}x gemm/vec_mul {:.3}x vec_mul/gemv {:.3}x control ratio {:.3}x",
+                 m[0], m[1], m[2], m[3], m[0] / m[2], m[0] / m[1], m[1] / m[2], m[0] / m[3]);
+
+        // lm_head shape: vocab x hidden, single row in.
+        const VOCAB: usize = 16384;
+        const REPS: usize = 10;
+        let embed = Array2::from_shape_fn((VOCAB, 576), |(r, c)| {
+            (((r * 576 + c) * 53 % 89) as f32 - 44.0) / 977.0
+        });
+        let hr = h.row(0).to_owned();
+        let mut logits = Array1::<f32>::zeros(VOCAB);
+        let mut run_lm = |mode: usize| {
+            let mut acc = 0.0f32;
+            let t0 = Instant::now();
+            for _ in 0..REPS {
+                match mode {
+                    0 => {
+                        let l = hr.dot(&embed.t());
+                        acc += l[0] + l[123] + l[VOCAB - 1];
+                    }
+                    1 => {
+                        ndarray::linalg::general_mat_vec_mul(
+                            1.0, &embed.view(), &hr.view(), 0.0, &mut logits.view_mut());
+                        acc += logits[0] + logits[123] + logits[VOCAB - 1];
+                    }
+                    _ => {
+                        gemv_into(logits.view_mut(), embed.view(), hr.view());
+                        acc += logits[0] + logits[123] + logits[VOCAB - 1];
+                    }
+                }
+            }
+            (t0.elapsed().as_nanos() as f64 / REPS as f64, acc)
+        };
+        for mode in 0..3 {
+            let _ = run_lm(mode);
+        }
+        for mode in 0..3 {
+            let before = crate::alloc_count::snapshot();
+            let _ = run_lm(mode);
+            println!("lm_head mode {mode} allocs/rep: {}",
+                     (crate::alloc_count::snapshot() - before) / REPS);
+        }
+        let mut ns: [Vec<f64>; 4] = Default::default();
+        for trial in 0..TRIALS {
+            let order: [usize; 4] = match trial % 4 {
+                0 => [0, 1, 2, 3],
+                1 => [1, 2, 3, 0],
+                2 => [2, 3, 0, 1],
+                _ => [3, 0, 1, 2],
+            };
+            let mut res = [(0.0f64, 0.0f32); 4];
+            for side in order {
+                res[side] = run_lm(if side == 3 { 0 } else { side });
+            }
+            let ctl_rel = ((res[3].1 - res[0].1) / res[0].1).abs();
+            assert!(ctl_rel < 1e-5, "lm control checksum rel diff {ctl_rel}");
+            for side in 1..3 {
+                let rel = ((res[side].1 - res[0].1) / res[0].1).abs();
+                assert!(rel < 1e-4, "lm {} checksum rel diff {rel}", names[side]);
+            }
+            println!("lm trial {trial}: dot {:.0} vec_mul {:.0} gemv {:.0} control {:.0} ns/rep",
+                     res[0].0, res[1].0, res[2].0, res[3].0);
+            for side in 0..4 {
+                ns[side].push(res[side].0);
+            }
+        }
+        let m: Vec<f64> = ns.iter_mut().map(|v| median(v)).collect();
+        println!("lm_head MEDIAN ns/rep (vocab {VOCAB}): dot {:.0} vec_mul {:.0} gemv {:.0} control {:.0}; \
+                  dot/gemv {:.3}x dot/vec_mul {:.3}x control ratio {:.3}x",
+                 m[0], m[1], m[2], m[3], m[0] / m[2], m[0] / m[1], m[0] / m[3]);
     }
 
 }
