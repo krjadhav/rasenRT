@@ -8,7 +8,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use ndarray::{Array1, Array2, Array3, ArrayView1, ArrayView2, ArrayViewMut1, ArrayViewMut2, s};
+use ndarray::{
+    s, Array1, Array2, Array3, ArrayView1, ArrayView2, ArrayViewMut1, ArrayViewMut2,
+    ArrayViewMut3,
+};
 use rand::Rng;
 use safetensors::tensor::{SafeTensors, TensorView};
 
@@ -255,33 +258,52 @@ fn silu_mul(mut gate: ArrayViewMut2<f32>, up: ArrayView2<f32>) {
     }
 }
 
-/// Cos/sin pairs for positions `pos_start..pos_start + seq`, indexed
-/// `[s][i]` for channel pair `i`. The same values apply to Q and K in
-/// every layer, so `forward` builds this once instead of recomputing
-/// `powf`/`sin_cos` 2 * num_layers times per token.
-fn rope_table(seq: usize, head_dim: usize, pos_start: usize, theta: f32) -> Vec<Vec<(f32, f32)>> {
+/// Cos/sin pairs for positions `pos_start..pos_start + seq`, written
+/// flat into caller-owned `out` as `[s * (head_dim / 2) + i]` for
+/// channel pair `i` (only the first `seq * head_dim / 2` entries are
+/// written; the rest is stale and ignored). The same values apply to
+/// Q and K in every layer, so `forward` builds this once instead of
+/// recomputing `powf`/`sin_cos` 2 * num_layers times per token. The
+/// old form returned a fresh `Vec<Vec<(f32, f32)>>` per forward —
+/// 1 + seq allocations (2 at decode `seq = 1`) — on top of the other
+/// per-forward buffers `Scratch` now hoists. Values and their order
+/// are unchanged, so results are bitwise identical.
+fn rope_table_into(
+    out: &mut [(f32, f32)],
+    seq: usize,
+    head_dim: usize,
+    pos_start: usize,
+    theta: f32,
+) {
     let half = head_dim / 2;
-    (0..seq)
-        .map(|s| {
-            let pos = pos_start + s;
-            (0..half)
-                .map(|i| {
-                    let freq = theta.powf(-(2.0 * i as f32) / head_dim as f32);
-                    (pos as f32 * freq).sin_cos()
-                })
-                .collect()
-        })
-        .collect()
+    assert!(out.len() >= seq * half, "rope scratch too small");
+    for s in 0..seq {
+        let pos = pos_start + s;
+        for i in 0..half {
+            let freq = theta.powf(-(2.0 * i as f32) / head_dim as f32);
+            out[s * half + i] = (pos as f32 * freq).sin_cos();
+        }
+    }
 }
 
-/// In-place rotary position embedding on a [seq, n_heads, head_dim] tensor.
+/// Allocating flat table, kept for tests/benchmarks that measure
+/// against it; `forward` writes into `Scratch` via `rope_table_into`.
+#[cfg(test)]
+fn rope_table(seq: usize, head_dim: usize, pos_start: usize, theta: f32) -> Vec<(f32, f32)> {
+    let mut table = vec![(0.0, 0.0); seq * (head_dim / 2)];
+    rope_table_into(&mut table, seq, head_dim, pos_start, theta);
+    table
+}
+
+/// In-place rotary position embedding on a [seq, n_heads, head_dim] tensor,
+/// with the flat table from `rope_table_into`.
 /// Rotates (x[i], x[i + head_dim/2]) pairs — the rotate-half convention.
-fn rope(x: &mut Array3<f32>, table: &[Vec<(f32, f32)>]) {
+fn rope(mut x: ArrayViewMut3<f32>, table: &[(f32, f32)]) {
     let (seq, _, head_dim) = x.dim();
     let half = head_dim / 2;
     for s in 0..seq {
         for i in 0..half {
-            let (sin, cos) = table[s][i];
+            let (sin, cos) = table[s * half + i];
             for h in 0..x.dim().1 {
                 let a = x[[s, h, i]];
                 let b = x[[s, h, i + half]];
@@ -461,7 +483,102 @@ fn proj_into(mut out: ArrayViewMut2<f32>, a: ArrayView2<f32>, w: ArrayView2<f32>
     }
 }
 
-fn forward(model: &Model, tokens: &[u32], cache: &mut Cache) -> Array1<f32> {
+/// Caller-owned workspace for `forward`: every buffer a forward
+/// pass needs, allocated once and reused for prefill and every
+/// decode token.
+///
+/// Before this, `forward` allocated its fixed buffers fresh on
+/// every call — counted exactly with the test allocator at 14
+/// allocations per decode token (30-layer synthetic model): the
+/// nested rope table (outer + 1 inner Vec at t = 1), `x`/`h`/`attn`,
+/// the projection scratch `q`/`k`/`v`/`gate`/`up`/`tmp`, two
+/// `scores` growth allocations (capacity 0 -> 4 -> 8 at that
+/// test's KV length 5; more growth reallocations at longer
+/// contexts), and the returned logits — plus zero-initialising all of
+/// them, including the vocabulary-sized logits. That was the whole
+/// remaining per-token allocation in `forward` after the t = 1 gemv
+/// path removed the per-layer ones; `sample()`'s probs buffer is a
+/// separate allocation, hoisted separately (open PR #6) and not
+/// counted here.
+///
+/// `Scratch::new(model, max_t, max_len)` sizes rows for the largest
+/// `tokens.len()` the caller will pass (the prompt length, for
+/// prefill) and `scores` capacity for the longest KV length
+/// (`max_len`, matching the `Cache`), so a reused `Scratch` makes
+/// `forward` allocate none of its own buffers at any t — decode is
+/// exactly 0 allocations, asserted in tests; prefill's only
+/// remaining allocations are the t > 1 gemm's own packing buffer
+/// per projection (7 per layer, also asserted), which is
+/// prefill-only and unchanged. The cost is retention: the buffers
+/// (bounded by `max_t` rows plus one logits vector) stay alive for
+/// the whole generation instead of being freed per token, which is
+/// the trade a small single-core device wants — bounded, attributable
+/// memory and no allocator traffic or zeroing in the decode loop.
+/// Every buffer is fully overwritten before it is read (`x` by the
+/// embedding copy, `h` by rms_norm, `attn` re-zeroed per layer,
+/// q/k/v/gate/up/tmp by proj_into, rope by rope_table_into,
+/// `scores` cleared per head, logits by gemv_into), so stale values
+/// from a previous token or a longer prefill cannot leak in —
+/// asserted bitwise against a fresh `Scratch` in tests. Arithmetic
+/// order is untouched, so logits/KV are bitwise identical to the
+/// per-call-allocation version.
+struct Scratch {
+    rope: Vec<(f32, f32)>, // [max_t * head_dim / 2], flat
+    x: Array2<f32>,        // [max_t, hidden]
+    h: Array2<f32>,        // [max_t, hidden]
+    attn: Array2<f32>,     // [max_t, hidden]
+    scores: Vec<f32>,      // capacity max_len, cleared per head
+    q: Array3<f32>,        // [max_t, n_heads, head_dim]
+    k: Array3<f32>,        // [max_t, n_kv, head_dim]
+    v: Array3<f32>,        // [max_t, n_kv, head_dim]
+    gate: Array2<f32>,     // [max_t, intermediate]
+    up: Array2<f32>,       // [max_t, intermediate]
+    tmp: Array2<f32>,      // [max_t, hidden] o/mlp temporary
+    logits: Array1<f32>,   // [vocab]
+}
+
+impl Scratch {
+    fn new(model: &Model, max_t: usize, max_len: usize) -> Self {
+        let c = &model.config;
+        let d = c.hidden_size;
+        let head_dim = d / c.num_attention_heads;
+        // Sizes come from the config/first layer, as every layer of
+        // a model shares these shapes; a layer with different
+        // projection shapes would panic in proj_into instead of
+        // silently working.
+        let intermediate = model
+            .layers
+            .first()
+            .map(|l| l.gate_proj.dim().0)
+            .unwrap_or(d);
+        Scratch {
+            rope: vec![(0.0, 0.0); max_t * (head_dim / 2)],
+            x: Array2::<f32>::zeros((max_t, d)),
+            h: Array2::<f32>::zeros((max_t, d)),
+            attn: Array2::<f32>::zeros((max_t, d)),
+            scores: Vec::with_capacity(max_len),
+            q: Array3::<f32>::zeros((max_t, c.num_attention_heads, head_dim)),
+            k: Array3::<f32>::zeros((max_t, c.num_key_value_heads, head_dim)),
+            v: Array3::<f32>::zeros((max_t, c.num_key_value_heads, head_dim)),
+            gate: Array2::<f32>::zeros((max_t, intermediate)),
+            up: Array2::<f32>::zeros((max_t, intermediate)),
+            tmp: Array2::<f32>::zeros((max_t, d)),
+            logits: Array1::<f32>::zeros(model.embed.nrows()),
+        }
+    }
+}
+
+/// One forward pass over `tokens` (prefill: the prompt; decode: one
+/// token), appending K/V to `cache` and returning the logits in
+/// `scratch` (borrowed — copy them if they must outlive the next
+/// call). With a reused `Scratch` sized as documented there, decode
+/// allocates nothing; see `Scratch` for the count it replaces.
+fn forward<'a>(
+    model: &Model,
+    tokens: &[u32],
+    cache: &mut Cache,
+    scratch: &'a mut Scratch,
+) -> &'a Array1<f32> {
     let c = &model.config;
     let t = tokens.len();
     let d = c.hidden_size;
@@ -470,40 +587,42 @@ fn forward(model: &Model, tokens: &[u32], cache: &mut Cache) -> Array1<f32> {
     let head_dim = d / n_heads;
     let pos = cache.len;
     assert!(pos + t <= cache.k[0].dim().1, "sequence longer than KV cache");
+    assert!(t <= scratch.x.nrows(), "tokens longer than Scratch max_t");
+    assert!(
+        cache.k[0].dim().1 <= scratch.scores.capacity(),
+        "Scratch scores capacity smaller than KV cache"
+    );
 
-    let rope_table = rope_table(t, head_dim, pos, c.rope_theta);
+    let Scratch {
+        rope: rope_buf,
+        x,
+        h,
+        attn,
+        scores,
+        q,
+        k,
+        v,
+        gate,
+        up,
+        tmp,
+        logits,
+    } = scratch;
+    rope_table_into(rope_buf, t, head_dim, pos, c.rope_theta);
+    let rope_buf = &rope_buf[..t * (head_dim / 2)];
+
+    // Views over the first t rows; rows beyond t hold stale values
+    // from a longer earlier call and are never read.
+    let mut x = x.slice_mut(s![..t, ..]);
+    let mut h = h.slice_mut(s![..t, ..]);
+    let mut attn = attn.slice_mut(s![..t, ..]);
+    let mut gate = gate.slice_mut(s![..t, ..]);
+    let mut up = up.slice_mut(s![..t, ..]);
+    let mut tmp = tmp.slice_mut(s![..t, ..]);
 
     // embed
-    let mut x = Array2::<f32>::zeros((t, d));
     for (i, &tok) in tokens.iter().enumerate() {
         x.row_mut(i).assign(&model.embed.row(tok as usize));
     }
-
-    // Scratch reused across layers: `h` is fully overwritten by the
-    // rms_norm_into calls below, `attn` is re-zeroed per layer because
-    // attend_head accumulates into it, and `scores` grows once to the
-    // longest KV length seen. The matmul outputs (q/k/v, gate/up,
-    // and the shared o/mlp temporary `tmp`) are likewise allocated
-    // once here and fully overwritten by proj_into each layer,
-    // removing 7 output allocations per layer per token (and, at
-    // t = 1, the 7 gemm packing allocations too). Sizes
-    // come from the config/first layer, as every layer of a model
-    // shares these shapes; a layer with different projection shapes
-    // would panic in general_mat_mul instead of silently working.
-    let intermediate = model
-        .layers
-        .first()
-        .map(|l| l.gate_proj.dim().0)
-        .unwrap_or(d);
-    let mut h = Array2::<f32>::zeros((t, d));
-    let mut attn = Array2::<f32>::zeros((t, d));
-    let mut scores: Vec<f32> = Vec::new();
-    let mut q = Array3::<f32>::zeros((t, n_heads, head_dim));
-    let mut k = Array3::<f32>::zeros((t, n_kv, head_dim));
-    let mut v = Array3::<f32>::zeros((t, n_kv, head_dim));
-    let mut gate = Array2::<f32>::zeros((t, intermediate));
-    let mut up = Array2::<f32>::zeros((t, intermediate));
-    let mut tmp = Array2::<f32>::zeros((t, d));
 
     for (li, layer) in model.layers.iter().enumerate() {
         // --- attention block ---
@@ -516,26 +635,28 @@ fn forward(model: &Model, tokens: &[u32], cache: &mut Cache) -> Array1<f32> {
             );
         }
         proj_into(
-            q.view_mut().into_shape_with_order((t, d)).unwrap(),
+            q.slice_mut(s![..t, .., ..])
+                .into_shape_with_order((t, d))
+                .unwrap(),
             h.view(),
             layer.q_proj.view(),
         );
         proj_into(
-            k.view_mut()
+            k.slice_mut(s![..t, .., ..])
                 .into_shape_with_order((t, n_kv * head_dim))
                 .unwrap(),
             h.view(),
             layer.k_proj.view(),
         );
         proj_into(
-            v.view_mut()
+            v.slice_mut(s![..t, .., ..])
                 .into_shape_with_order((t, n_kv * head_dim))
                 .unwrap(),
             h.view(),
             layer.v_proj.view(),
         );
-        rope(&mut q, &rope_table);
-        rope(&mut k, &rope_table);
+        rope(q.slice_mut(s![..t, .., ..]), rope_buf);
+        rope(k.slice_mut(s![..t, .., ..]), rope_buf);
 
         // write new k/v into the cache (positions pos..pos+t)
         for hh in 0..n_kv {
@@ -566,7 +687,7 @@ fn forward(model: &Model, tokens: &[u32], cache: &mut Cache) -> Array1<f32> {
                     cache.v[li].slice(s![kvh, .., ..]),
                     upto,
                     scale,
-                    &mut scores,
+                    scores,
                     &mut row[hh * head_dim..(hh + 1) * head_dim],
                 );
             }
@@ -594,13 +715,6 @@ fn forward(model: &Model, tokens: &[u32], cache: &mut Cache) -> Array1<f32> {
     // final norm + lm_head (tied to embeddings); `h` is dead after the
     // layer loop, so its last row is the norm output scratch.
     rms_norm_into(h.row_mut(t - 1), x.row(t - 1), model.norm.view(), c.rms_norm_eps);
-    // lm_head is a single-row projection at any t, so it takes the
-    // same gemv path into the returned logits buffer. (The old
-    // `dot` form allocated only that buffer too — measured — so
-    // this saves no allocation here; it keeps one projection
-    // kernel and measured indistinguishable in speed, see
-    // gemv_bench. The logits allocation itself remains.)
-    let mut logits = Array1::<f32>::zeros(model.embed.nrows());
     gemv_into(logits.view_mut(), model.embed.view(), h.row(t - 1));
     logits
 }
@@ -845,13 +959,18 @@ fn main() {
         .get_ids()
         .to_vec();
 
-    let mut cache = Cache::new(&model, prompt_ids.len() + args.max_tokens);
+    let max_len = prompt_ids.len() + args.max_tokens;
+    let mut cache = Cache::new(&model, max_len);
+    // One caller-owned workspace for prefill + every decode token:
+    // forward() itself then allocates nothing per token (sample()'s
+    // probs buffer is separate; see Scratch).
+    let mut scratch = Scratch::new(&model, prompt_ids.len().max(1), max_len);
     let mut rng = rand::thread_rng();
     let mut generated: Vec<u32> = Vec::new();
 
     // prefill: one forward pass over the whole prompt
     let t0 = Instant::now();
-    let mut next = sample(&forward(&model, &prompt_ids, &mut cache), args.temperature, args.top_p, &mut rng);
+    let mut next = sample(forward(&model, &prompt_ids, &mut cache, &mut scratch), args.temperature, args.top_p, &mut rng);
     let prefill_ms = t0.elapsed().as_millis();
     eprintln!("prefill: {} tokens in {prefill_ms} ms", prompt_ids.len());
 
@@ -867,7 +986,7 @@ fn main() {
         use std::io::Write as _;
         std::io::stdout().flush().unwrap();
         next = sample(
-            &forward(&model, &[next], &mut cache),
+            forward(&model, &[next], &mut cache, &mut scratch),
             args.temperature,
             args.top_p,
             &mut rng,
@@ -896,7 +1015,7 @@ mod tests {
     fn rope_at_position_zero_is_identity() {
         let mut x = filled(1, 3, 64);
         let orig = x.clone();
-        rope(&mut x, &rope_table(1, 64, 0, 10000.0));
+        rope(x.view_mut(), &rope_table(1, 64, 0, 10000.0));
         assert_eq!(x, orig);
     }
 
@@ -904,7 +1023,7 @@ mod tests {
     fn rope_preserves_pair_norms() {
         let mut x = filled(4, 9, 64);
         let orig = x.clone();
-        rope(&mut x, &rope_table(4, 64, 17, 10000.0));
+        rope(x.view_mut(), &rope_table(4, 64, 17, 10000.0));
         for s in 0..4 {
             for h in 0..9 {
                 for i in 0..32 {
@@ -928,7 +1047,7 @@ mod tests {
         for (seq, heads) in [(1, 9), (1, 3), (5, 9), (5, 3)] {
             let mut via_table = filled(seq, heads, 64);
             let mut via_old = via_table.clone();
-            rope(&mut via_table, &rope_table(seq, 64, 128, 10000.0));
+            rope(via_table.view_mut(), &rope_table(seq, 64, 128, 10000.0));
             rope_old(&mut via_old, 128, 10000.0);
             assert_eq!(via_table, via_old, "seq={seq} heads={heads}");
         }
@@ -1348,8 +1467,8 @@ mod tests {
             for it in 0..ITERS {
                 let table = rope_table(1, 64, 128 + it % 8, 10000.0);
                 for _ in 0..LAYERS {
-                    rope(&mut q, &table);
-                    rope(&mut k, &table);
+                    rope(q.view_mut(), &table);
+                    rope(k.view_mut(), &table);
                 }
             }
             let new = t0.elapsed();
@@ -2136,8 +2255,8 @@ mod tests {
             let mut q = h.dot(&layer.q_proj.t()).into_shape_with_order((t, n_heads, head_dim)).unwrap();
             let mut k = h.dot(&layer.k_proj.t()).into_shape_with_order((t, n_kv, head_dim)).unwrap();
             let v = h.dot(&layer.v_proj.t()).into_shape_with_order((t, n_kv, head_dim)).unwrap();
-            rope(&mut q, &rope_table);
-            rope(&mut k, &rope_table);
+            rope(q.view_mut(), &rope_table);
+            rope(k.view_mut(), &rope_table);
             for hh in 0..n_kv {
                 for s in 0..t {
                     cache.k[li].slice_mut(s![hh, pos + s, ..]).assign(&k.slice(s![s, hh, ..]));
@@ -2216,10 +2335,11 @@ mod tests {
         let model = synthetic_model(3, 64, 4, 2, 128, 97);
         let mut cache_new = Cache::new(&model, 16);
         let mut cache_old = Cache::new(&model, 16);
+        let mut scratch = Scratch::new(&model, 4, 16);
         for (step, tokens) in [&[1u32, 5, 9, 3][..], &[7][..], &[42][..], &[7][..]]
             .iter().enumerate()
         {
-            let new = forward(&model, tokens, &mut cache_new);
+            let new = forward(&model, tokens, &mut cache_new, &mut scratch).clone();
             let old = forward_allocating(&model, tokens, &mut cache_old);
             let max_diff = new.iter().zip(old.iter())
                 .map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
@@ -2255,11 +2375,26 @@ mod tests {
         let model = synthetic_model(30, 64, 4, 2, 128, 97);
         let mut cache_new = Cache::new(&model, 16);
         let mut cache_old = Cache::new(&model, 16);
-        let _ = forward(&model, &[1, 5, 9, 3], &mut cache_new);
+        // Scratch construction is a one-time 12 allocations (rope,
+        // x/h/attn, scores capacity, q/k/v, gate/up, tmp, logits).
+        let before = crate::alloc_count::snapshot();
+        let mut scratch = Scratch::new(&model, 4, 16);
+        assert_eq!(crate::alloc_count::snapshot() - before, 12);
+        // Prefill (t = 4) through the reused Scratch: the only
+        // allocations left are the gemm packing buffers, 7 per
+        // layer — prefill-only, unchanged by the hoist.
+        let before = crate::alloc_count::snapshot();
+        let _ = forward(&model, &[1, 5, 9, 3], &mut cache_new, &mut scratch);
+        assert_eq!(crate::alloc_count::snapshot() - before, 7 * 30);
         let _ = forward_allocating(&model, &[1, 5, 9, 3], &mut cache_old);
         let before = crate::alloc_count::snapshot();
-        let new = forward(&model, &[7], &mut cache_new);
+        let new = forward(&model, &[7], &mut cache_new, &mut scratch);
         let new_allocs = crate::alloc_count::snapshot() - before;
+        let new = new.clone();
+        // Steady state: a second decode token also allocates nothing.
+        let before = crate::alloc_count::snapshot();
+        let _ = forward(&model, &[42], &mut cache_new, &mut scratch);
+        assert_eq!(crate::alloc_count::snapshot() - before, 0);
         let before = crate::alloc_count::snapshot();
         let old = forward_allocating(&model, &[7], &mut cache_old);
         let old_allocs = crate::alloc_count::snapshot() - before;
@@ -2267,18 +2402,19 @@ mod tests {
         let max_diff = new.iter().zip(old.iter())
             .map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
         assert!(max_diff < 1e-4, "decode logit diff {max_diff}");
-        // Per layer, the old form paid 7 matmul-output allocations
-        // plus 7 gemm packing allocations; both are gone now
-        // (scratch reuse, then the t=1 gemv path), i.e. 420 removed
-        // over 30 layers, minus the 6 scratch buffers allocated
-        // once per forward: net -414, 428 -> 14. The remaining 14
-        // are fixed per-forward buffers (rope table, x/h/attn, the
-        // reused projection scratch, scores growth, the returned
-        // logits) — no per-layer allocation is left; hoisting
-        // those out of `forward` is the next step to zero.
-        assert_eq!(old_allocs - new_allocs, 414);
-        assert_eq!(new_allocs, 14);
-        assert_eq!(old_allocs, 428);
+        // Per layer, the allocating form paid 7 matmul-output
+        // allocations plus 7 gemm packing allocations (420 over 30
+        // layers), plus fixed per-forward buffers. Those fixed
+        // buffers were the last 14 per decode token on main before
+        // the Scratch hoist (nested rope table 2, x/h/attn 3,
+        // q/k/v/gate/up/tmp 6, scores growth 2, logits 1 — measured
+        // 428 -> 14 by the t=1 gemv change); hoisting them into
+        // caller-owned Scratch takes decode to exactly 0. The
+        // preserved allocating forward now counts 427, not 428,
+        // because it shares the flattened rope table (1 allocation
+        // instead of the nested 2).
+        assert_eq!(new_allocs, 0);
+        assert_eq!(old_allocs, 427);
         // One projection call each way: allocating `dot` pays for
         // its output buffer plus the gemm packing buffer,
         // `matmul_into` pays only the packing buffer, and the t=1
@@ -2303,6 +2439,182 @@ mod tests {
         ndarray::linalg::general_mat_vec_mul(
             1.0, &w.view(), &a.row(0), 0.0, &mut out.row_mut(0));
         assert_eq!(crate::alloc_count::snapshot() - before, 0);
+    }
+
+    #[test]
+    fn forward_scratch_reuse_bitwise() {
+        // Hoisting buffers into caller-owned Scratch must not change
+        // a single bit: same prefill+decode sequence through one
+        // reused Scratch (sized for the 4-token prefill, then reused
+        // at t = 1 with stale rows beyond row 0) vs a fresh Scratch
+        // per call, then a second, shorter sequence on the reused
+        // Scratch after resetting the cache. Logits and the whole
+        // KV cache compared bitwise.
+        let model = synthetic_model(3, 64, 4, 2, 128, 97);
+        let run = |seqs: &[&[u32]], fresh_each_call: bool| {
+            let mut cache = Cache::new(&model, 16);
+            let mut scratch = Scratch::new(&model, 4, 16);
+            let mut all_logits = Vec::new();
+            for tokens in seqs {
+                if fresh_each_call {
+                    scratch = Scratch::new(&model, tokens.len(), 16);
+                }
+                all_logits.push(forward(&model, tokens, &mut cache, &mut scratch).clone());
+            }
+            (all_logits, cache)
+        };
+        let seq: [&[u32]; 4] = [&[1, 5, 9, 3], &[7], &[42], &[7]];
+        let (reused_logits, reused_cache) = run(&seq, false);
+        let (fresh_logits, fresh_cache) = run(&seq, true);
+        for (step, (a, b)) in reused_logits.iter().zip(&fresh_logits).enumerate() {
+            assert!(
+                a.iter().zip(b.iter()).all(|(x, y)| x.to_bits() == y.to_bits()),
+                "step {step} logits differ reused vs fresh scratch"
+            );
+        }
+        for li in 0..model.layers.len() {
+            for (a, b) in [
+                (&reused_cache.k[li], &fresh_cache.k[li]),
+                (&reused_cache.v[li], &fresh_cache.v[li]),
+            ] {
+                assert!(
+                    a.iter().zip(b.iter()).all(|(x, y)| x.to_bits() == y.to_bits()),
+                    "layer {li} KV differs reused vs fresh scratch"
+                );
+            }
+        }
+        // Shorter second sequence on a scratch that previously held
+        // a 4-token prefill: stale rows must not leak.
+        let seq2: [&[u32]; 3] = [&[9, 9], &[3], &[3]];
+        let mut cache = Cache::new(&model, 16);
+        let mut scratch = Scratch::new(&model, 4, 16);
+        let _ = forward(&model, &[1, 5, 9, 3], &mut cache, &mut scratch);
+        cache.len = 0;
+        let mut reused2 = Vec::new();
+        for tokens in &seq2 {
+            reused2.push(forward(&model, tokens, &mut cache, &mut scratch).clone());
+        }
+        let (fresh2, _) = run(&seq2, true);
+        for (step, (a, b)) in reused2.iter().zip(&fresh2).enumerate() {
+            assert!(
+                a.iter().zip(b.iter()).all(|(x, y)| x.to_bits() == y.to_bits()),
+                "second sequence step {step} logits differ"
+            );
+        }
+    }
+
+    /// Decode forward with reused vs fresh-per-token `Scratch`:
+    /// isolates the allocation + zero-initialisation the hoist
+    /// removes. Buffer sizes are SmolLM2-135M decode sizes (hidden
+    /// 576, kv width 192, intermediate 1536, t = 1) with vocab
+    /// 16384 (logits buffer 64 KiB; the real 49152 vocab would make
+    /// the fresh side's zeroing 3x larger) and 2 layers instead of
+    /// 30, so the fixed-buffer cost is a larger fraction of the
+    /// token than in a real 135M decode — this is not an end-to-end
+    /// tok/s claim, and weights/logits stay cache-hot on this VM.
+    /// The fresh side constructs `Scratch::new(.., 1, ..)` per token
+    /// (12 allocations; the pre-hoist `forward` paid 14 — the nested
+    /// rope table's inner Vec and one extra `scores` growth realloc
+    /// — so it slightly understates the old cost). Three sides per
+    /// trial (reused, fresh, reused as identical-code control),
+    /// order rotated, medians reported.
+    /// Run: cargo test --release forward_scratch_bench -- --ignored --nocapture --test-threads=1
+    #[test]
+    #[ignore]
+    fn forward_scratch_bench() {
+        const TOKENS: usize = 50;
+        const TRIALS: usize = 9;
+        let model = synthetic_model(2, 576, 9, 3, 1536, 16384);
+        let mut cache = Cache::new(&model, 64);
+        let mut scratch = Scratch::new(&model, 4, 64);
+        let _ = forward(&model, &[1, 5, 9, 3], &mut cache, &mut scratch);
+        let pos = cache.len;
+        let mut decode_scratch = Scratch::new(&model, 1, 64);
+
+        // Exact allocation counts per decode token, each side.
+        cache.len = pos;
+        let before = crate::alloc_count::snapshot();
+        for _ in 0..10 {
+            cache.len = pos;
+            let _ = forward(&model, &[7], &mut cache, &mut decode_scratch);
+        }
+        let reused_allocs = (crate::alloc_count::snapshot() - before) / 10;
+        let before = crate::alloc_count::snapshot();
+        for _ in 0..10 {
+            cache.len = pos;
+            let mut fresh = Scratch::new(&model, 1, 64);
+            let _ = forward(&model, &[7], &mut cache, &mut fresh);
+        }
+        let fresh_allocs = (crate::alloc_count::snapshot() - before) / 10;
+        println!("allocs/decode token: reused {reused_allocs} fresh-scratch {fresh_allocs}");
+        assert_eq!(reused_allocs, 0);
+        assert_eq!(fresh_allocs, 12);
+
+        let run_reused = |cache: &mut Cache, scratch: &mut Scratch| {
+            let mut acc = 0.0f32;
+            let t0 = Instant::now();
+            for _ in 0..TOKENS {
+                cache.len = pos;
+                let logits = forward(&model, &[7], cache, scratch);
+                acc += logits[0] + logits[logits.len() - 1];
+            }
+            (t0.elapsed().as_nanos() as f64 / TOKENS as f64, acc)
+        };
+        let run_fresh = |cache: &mut Cache| {
+            let mut acc = 0.0f32;
+            let t0 = Instant::now();
+            for _ in 0..TOKENS {
+                cache.len = pos;
+                let mut fresh = Scratch::new(&model, 1, 64);
+                let logits = forward(&model, &[7], cache, &mut fresh);
+                acc += logits[0] + logits[logits.len() - 1];
+            }
+            (t0.elapsed().as_nanos() as f64 / TOKENS as f64, acc)
+        };
+        let _ = run_reused(&mut cache, &mut decode_scratch);
+        let _ = run_fresh(&mut cache);
+        let (mut reused_ns, mut fresh_ns, mut ctl_ns) = (Vec::new(), Vec::new(), Vec::new());
+        for trial in 0..TRIALS {
+            let (r, f, c) = match trial % 3 {
+                0 => {
+                    let r = run_reused(&mut cache, &mut decode_scratch);
+                    let f = run_fresh(&mut cache);
+                    let c = run_reused(&mut cache, &mut decode_scratch);
+                    (r, f, c)
+                }
+                1 => {
+                    let f = run_fresh(&mut cache);
+                    let c = run_reused(&mut cache, &mut decode_scratch);
+                    let r = run_reused(&mut cache, &mut decode_scratch);
+                    (r, f, c)
+                }
+                _ => {
+                    let c = run_reused(&mut cache, &mut decode_scratch);
+                    let r = run_reused(&mut cache, &mut decode_scratch);
+                    let f = run_fresh(&mut cache);
+                    (r, f, c)
+                }
+            };
+            assert_eq!(r.1.to_bits(), f.1.to_bits(), "checksum mismatch");
+            assert_eq!(r.1.to_bits(), c.1.to_bits(), "control checksum mismatch");
+            println!(
+                "trial {trial}: reused {:.0} ns/token fresh {:.0} ns/token control {:.0} ns/token",
+                r.0, f.0, c.0
+            );
+            reused_ns.push(r.0);
+            fresh_ns.push(f.0);
+            ctl_ns.push(c.0);
+        }
+        let median = |v: &mut Vec<f64>| {
+            v.sort_by(|a, b| a.total_cmp(b));
+            v[v.len() / 2]
+        };
+        let (r, f, c) = (median(&mut reused_ns), median(&mut fresh_ns), median(&mut ctl_ns));
+        println!(
+            "median ns/token: reused {r:.0} fresh {f:.0} control {c:.0}; fresh/reused {:.3}x, control ratio {:.3}x",
+            f / r,
+            r / c
+        );
     }
 
     /// SmolLM2-135M decode matmul sequence: per token, 30 layers of
